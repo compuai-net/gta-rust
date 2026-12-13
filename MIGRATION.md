@@ -261,3 +261,13 @@ Phase 1: rustup in den Workspace installieren (`~/.cargo`/`~/.rustup`),
 Cargo-Workspace `gta-core`/`gta-cli` anlegen, CI-Gate-Skript
 (`scripts/run-tests.sh`-Äquivalent) und Golden-Spiegelung aus dem
 C++-Repo einrichten.
+
+### Phase 6b -- GUI (gba-gui) -- FERTIG (2026-12-13)
+
+* Crate `gba-gui`: 1:1-Port von `gba-emulator/src/gui/main.cpp` (463 Zeilen C++ -> ~800 Zeilen Rust, inkl. FFI-Modul `sdl.rs`).
+* **Handgeschriebene SDL2-FFI-Bindings** statt der `sdl2`-Crate: statisches `libSDL2.a` aus `/workspace/sdl2-build`; alle Konstanten per C++-Probe gegen die echten Header verifiziert (u.a. `SDL_PIXELFORMAT_ARGB8888 = 0x16362004` -- NICHT der uebliche 0x16362444-Wert; SDL-2.32-Header haben explizites timestamp/windowID-Layout, Scancode-Offset 16 im Event-Union).
+* Zwei Linker-Fallen (in build.rs dokumentiert): (1) `-lsdl2` sucht `libsdl2.a` (klein) -> `-l:libSDL2.a`; (2) rustc/musl setzt sein `-lc` VOR user link-args (+`-nodefaultlibs`), C++ laesst g++ libc ANHAENGEN -> `--start-group` um SDL2+libc am Ende.
+* Rust-Divergenz (dokumentiert): Machine hinter `Mutex` (C++-Callback teilt `Gui*` unsynchron); SDL-Audio-Callback sperrt nur zum Ring-Drain. Shutdown-Reihenfolge: erst `Pause(1)`+`Close`, dann ctx lesen/free (UAF-Fix).
+* Test-Seam `--inject-key SC,...`: synthetische SDL_KEYDOWNs durch die echte Event-Queue -- beweist den FFI-Event-Pfad headless (was `--press` umgeht).
+* Verifikation (`scripts/gui-verify.sh`, alle OK): GUI==CLI AE=0 (scroll 120); `--press A` und `--inject-key 29` -> srgb(255,0,0), untereinander AE=0; **Zyklus-Paritaet gegen die C++-GUI byte-identisch** (600 Frames: cycles=168538077); F4-Savestate-Roundtrip OK; Audio-Geraet-Pfad (SDL_AUDIODRIVER=dummy, --audio on): callbacks/samples/underruns plausibel.
+* Suite 82/82, clippy 0, fmt sauber.

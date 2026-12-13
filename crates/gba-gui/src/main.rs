@@ -1,0 +1,800 @@
+//! gba-gui -- SDL2 front-end for the GBA core (Rust rewrite of
+//! gba-emulator/src/gui/main.cpp, Step 14).
+//!
+//! The C++ GUI only includes gba.h; here the crate boundary replaces the C
+//! boundary: this binary drives `gba_core::machine::Machine` directly and
+//! nothing else of the core. Everything else is a 1:1 port:
+//!
+//!   video : software renderer, nearest-filtered integer-scaled blit of the
+//!           240x160 RGB555 framebuffer (same rgb555->rgb888 formula as the
+//!           CLI/goldens -- GBA colour word: B = bits 0-4, G = 5-9,
+//!           R = bits 10-14 -- so screenshots are pixel-identical to --png)
+//!   audio : SDL callback draining the core ring at 48 kHz; when no device
+//!           is available (headless / dummy driver / --audio off) a manual
+//!           per-frame pump keeps the ring drained and counts samples
+//!           (the 8887b4c headless lesson: audio is an OPTIONAL subsystem,
+//!           never fatal -- SDL 2.32's dummy audio driver is demand-only)
+//!   keys  : arrows = D-pad, Z=A, X=B, A=L, S=R, Enter=Start, Space=Select
+//!   hotkeys: F1 save state, F3 load state, F4 save+load round-trip check,
+//!           P pause, Tab fast-forward, F fullscreen, F8 screenshot (PPM),
+//!           -/= window scale, Esc quit
+//!
+//! # Rust divergences (documented)
+//!
+//! * The C++ callback shares `Gui* g` with the main thread unsynchronised.
+//!   Here the Machine lives behind a `Mutex`; the SDL audio callback locks
+//!   it only to drain the ring. Observationally equivalent in every mode we
+//!   verify, strictly safer.
+//! * Test seam `--inject-key SC,...`: pushes synthetic SDL_KEYDOWN events
+//!   through the real SDL event queue, so the FFI event-parse path (which
+//!   --press bypasses) is provable headless. Rust-only addition.
+//!
+//! Usage: gba_gui <rom.gba> [--scale N] [--frames N] [--screenshot PATH.ppm]
+//!                [--audio on|off] [--fast] [--throttle]
+//!                [--press A,B,UP] [--state PATH] [--inject-key 29,46]
+//!        --frames N runs exactly N frames then exits (headless verification
+//!        mode; no audio device by default, manual pump instead).
+mod sdl;
+
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::Mutex;
+
+use gba_core::machine::{Machine, K_FB_H, K_FB_W};
+
+/// GBA timing (GBATEK: 16.78 MHz master clock, 280,896 cycles/frame).
+/// Real-time period of one frame ~= 16.740 ms (~59.73 Hz). C++ `kFrameMs`.
+const FRAME_MS: f64 = 1000.0 * 280896.0 / 16780000.0;
+
+/// GBA key bits (gba.h GBA_KEY_*).
+const KEY_A: u16 = 1 << 0;
+const KEY_B: u16 = 1 << 1;
+const KEY_SELECT: u16 = 1 << 2;
+const KEY_START: u16 = 1 << 3;
+const KEY_RIGHT: u16 = 1 << 4;
+const KEY_LEFT: u16 = 1 << 5;
+const KEY_UP: u16 = 1 << 6;
+const KEY_DOWN: u16 = 1 << 7;
+const KEY_R: u16 = 1 << 8;
+const KEY_L: u16 = 1 << 9;
+
+/// scancode -> GBA key (C++ kKeys).
+const KEY_BINDS: [(u32, u16); 10] = [
+    (sdl::SC_RIGHT, KEY_RIGHT),
+    (sdl::SC_LEFT, KEY_LEFT),
+    (sdl::SC_UP, KEY_UP),
+    (sdl::SC_DOWN, KEY_DOWN),
+    (sdl::SC_Z, KEY_A),
+    (sdl::SC_X, KEY_B),
+    (sdl::SC_A, KEY_L),
+    (sdl::SC_S, KEY_R),
+    (sdl::SC_RETURN, KEY_START),
+    (sdl::SC_SPACE, KEY_SELECT),
+];
+
+/// --press names (C++ kPresses).
+fn press_key(name: &str) -> Option<u16> {
+    Some(match name {
+        "A" => KEY_A,
+        "B" => KEY_B,
+        "L" => KEY_L,
+        "R" => KEY_R,
+        "START" => KEY_START,
+        "SELECT" => KEY_SELECT,
+        "UP" => KEY_UP,
+        "DOWN" => KEY_DOWN,
+        "LEFT" => KEY_LEFT,
+        "RIGHT" => KEY_RIGHT,
+        _ => return None,
+    })
+}
+
+/// RGB555 -> RGB888 (identical formula to the CLI/goldens).
+fn rgb555_to_rgb888(v: u32) -> [u8; 3] {
+    let r5 = (v >> 10) & 0x1F;
+    let g5 = (v >> 5) & 0x1F;
+    let b5 = v & 0x1F;
+    [
+        ((r5 << 3) | (r5 >> 2)) as u8,
+        ((g5 << 3) | (g5 >> 2)) as u8,
+        ((b5 << 3) | (b5 >> 2)) as u8,
+    ]
+}
+
+/// Shared state for the SDL audio callback (raw pointer to the callback
+/// thread; lives until SDL_CloseAudioDevice). The machine pointer is the
+/// one owned by the main-thread Gui -- intentionally shared, serialised by
+/// its Mutex.
+struct AudioCtx {
+    machine: *const Mutex<Machine>,
+    cb_count: AtomicU64,
+    cb_samples: AtomicU64,
+    cb_underruns: AtomicU64,
+}
+
+unsafe extern "C" fn audio_callback(
+    userdata: *mut std::os::raw::c_void,
+    stream: *mut u8,
+    len: std::os::raw::c_int,
+) {
+    let ctx = &*(userdata as *const AudioCtx);
+    ctx.cb_count.fetch_add(1, SeqCst);
+    let max_samples = (len / 2) as usize;
+    let n = {
+        let machine = &*ctx.machine;
+        let mut m = machine.lock().expect("machine mutex poisoned");
+        let out: &mut [i16] =
+            unsafe { std::slice::from_raw_parts_mut(stream as *mut i16, max_samples) };
+        m.ring.read_some(out) as usize
+    };
+    if n < max_samples {
+        // underrun: silence the remainder
+        unsafe {
+            std::ptr::write_bytes(stream.add(n * 2), 0, (max_samples - n) * 2);
+        }
+        ctx.cb_underruns.fetch_add(1, SeqCst);
+    }
+    ctx.cb_samples.fetch_add(n as u64, SeqCst);
+}
+
+struct Gui {
+    machine: Mutex<Machine>,
+    win: *mut sdl::SDL_Window,
+    ren: *mut sdl::SDL_Renderer,
+    tex: *mut sdl::SDL_Texture,
+    dev: u32,
+    /// manual-pump sample counter (C++ pumpSamples)
+    pump_samples: u64,
+    /// held keys (released wholesale on window-focus loss)
+    held: u16,
+    /// --press keys, applied after ROM load
+    press_queue: Vec<u16>,
+    /// --inject-key scancodes (test seam), pushed after window creation
+    inject_queue: Vec<u32>,
+    /// 0 = interactive until quit (C++ framesTarget)
+    frames_target: u32,
+    frames_run: u32,
+    fast: bool, // Tab / --fast: uncapped
+    paused: bool,
+    quit: bool,
+    fullscreen: bool,
+    scale: i32,
+    rom_name: String,
+    state_path: String,
+    screenshot_path: String,
+    /// speed reporting (C++ t0 / emuMsEma)
+    t0: std::time::Instant,
+    emu_ms_ema: f64,
+}
+
+impl Gui {
+    fn set_key(&mut self, key: u16, down: bool) {
+        let mut m = self.machine.lock().unwrap();
+        m.bus.set_key(key, down);
+        if down {
+            self.held |= key;
+        } else {
+            self.held &= !key;
+        }
+    }
+
+    fn release_all(&mut self) {
+        if self.held != 0 {
+            let mut m = self.machine.lock().unwrap();
+            m.bus.set_key(self.held, false);
+            self.held = 0;
+        }
+    }
+
+    fn present_frame(&mut self) {
+        // Copy the framebuffer under the lock, convert outside it.
+        let (fb, w, h): (Vec<u32>, usize, usize) = {
+            let m = self.machine.lock().unwrap();
+            (m.fb().to_vec(), K_FB_W, K_FB_H)
+        };
+        let mut pixels: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let mut pitch: std::os::raw::c_int = 0;
+        let rc =
+            unsafe { sdl::SDL_LockTexture(self.tex, std::ptr::null(), &mut pixels, &mut pitch) };
+        if rc != 0 || pixels.is_null() {
+            return;
+        }
+        let pitch = pitch as usize;
+        for y in 0..h {
+            let row = unsafe { pixels.add(y * pitch) } as *mut u32;
+            for x in 0..w {
+                let rgb = rgb555_to_rgb888(fb[y * w + x]);
+                unsafe {
+                    *row.add(x) = 0xFF00_0000
+                        | ((rgb[0] as u32) << 16)
+                        | ((rgb[1] as u32) << 8)
+                        | (rgb[2] as u32);
+                }
+            }
+        }
+        unsafe {
+            sdl::SDL_UnlockTexture(self.tex);
+            sdl::SDL_RenderClear(self.ren);
+            sdl::SDL_RenderCopy(self.ren, self.tex, std::ptr::null(), std::ptr::null());
+            sdl::SDL_RenderPresent(self.ren);
+        }
+    }
+
+    /// Manual pump for the no-device case (headless / dummy / --audio off).
+    fn pump_audio_manual(&mut self) {
+        let mut m = self.machine.lock().unwrap();
+        let mut scratch = [0i16; 1024];
+        loop {
+            let n = m.ring.read_some(&mut scratch);
+            self.pump_samples += n as u64;
+            if (n as usize) < scratch.len() {
+                break;
+            }
+        }
+    }
+
+    fn write_screenshot(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let fb: Vec<u32> = {
+            let m = self.machine.lock().unwrap();
+            m.fb().to_vec()
+        };
+        let mut rgb = vec![0u8; fb.len() * 3];
+        for (i, &v) in fb.iter().enumerate() {
+            rgb[i * 3..i * 3 + 3].copy_from_slice(&rgb555_to_rgb888(v));
+        }
+        use std::io::Write;
+        let mut f = match std::fs::File::create(path) {
+            Ok(f) => f,
+            Err(_) => {
+                eprintln!("gui: cannot write screenshot '{}'", path);
+                return false;
+            }
+        };
+        let _ = write!(f, "P6\n{} {}\n255\n", K_FB_W, K_FB_H);
+        let _ = f.write_all(&rgb);
+        eprintln!("gui: screenshot -> {}", path);
+        true
+    }
+
+    fn update_title(&self) {
+        let elapsed = self.t0.elapsed().as_secs_f64();
+        let fps = if elapsed > 0.0 {
+            self.frames_run as f64 / elapsed
+        } else {
+            0.0
+        };
+        let speed = if self.emu_ms_ema > 0.0 {
+            FRAME_MS / self.emu_ms_ema * 100.0
+        } else {
+            100.0
+        };
+        let speed = if speed > 999.0 { 999.0 } else { speed };
+        let title = format!(
+            "gba_gui -- {} -- {:.0}% ({:.1} fps{}{})",
+            self.rom_name,
+            speed,
+            fps,
+            if self.paused { " [PAUSED]" } else { "" },
+            if self.fast { " [FAST]" } else { "" }
+        );
+        unsafe {
+            let c = std::ffi::CString::new(title).unwrap();
+            sdl::SDL_SetWindowTitle(self.win, c.as_ptr());
+        }
+    }
+
+    fn resize_window(&self) {
+        unsafe {
+            sdl::SDL_SetWindowSize(self.win, 240 * self.scale, 160 * self.scale);
+        }
+    }
+
+    fn do_save_state(&mut self) -> bool {
+        let mut m = self.machine.lock().unwrap();
+        match m.save_state_file(&self.state_path) {
+            Ok(()) => {
+                eprintln!("gui: state saved -> {}", self.state_path);
+                true
+            }
+            Err(err) => {
+                eprintln!("gui: save-state FAILED: {}", err);
+                false
+            }
+        }
+    }
+
+    fn do_load_state(&mut self) -> bool {
+        let mut m = self.machine.lock().unwrap();
+        match m.load_state_file(&self.state_path) {
+            Ok(()) => {
+                let c = m.cpu.cycles;
+                eprintln!("gui: state loaded <- {} (cycle {})", self.state_path, c);
+                true
+            }
+            Err(err) => {
+                eprintln!("gui: load-state FAILED: {}", err);
+                false
+            }
+        }
+    }
+
+    fn handle_event(&mut self, e: &sdl::SDL_Event) {
+        if e.ty == sdl::SDL_QUIT {
+            self.quit = true;
+            return;
+        }
+        if e.ty == sdl::SDL_WINDOWEVENT {
+            let we = e.window_event();
+            if we == sdl::SDL_WINDOWEVENT_FOCUS_LOST || we == sdl::SDL_WINDOWEVENT_HIDDEN {
+                self.release_all();
+            }
+            return;
+        }
+        if e.ty != sdl::SDL_KEYDOWN && e.ty != sdl::SDL_KEYUP {
+            return;
+        }
+        let down = e.ty == sdl::SDL_KEYDOWN;
+        let sc = e.key_scancode();
+        if down {
+            match sc {
+                sdl::SC_ESCAPE => {
+                    self.quit = true;
+                    return;
+                }
+                sdl::SC_F => {
+                    self.fullscreen = !self.fullscreen;
+                    unsafe {
+                        sdl::SDL_SetWindowFullscreen(
+                            self.win,
+                            if self.fullscreen {
+                                sdl::SDL_WINDOW_FULLSCREEN
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                    return;
+                }
+                sdl::SC_F1 => {
+                    self.do_save_state();
+                    return;
+                }
+                sdl::SC_F3 => {
+                    self.do_load_state();
+                    return;
+                }
+                sdl::SC_F4 => {
+                    // save+load round-trip check
+                    let ok = self.do_save_state() && self.do_load_state();
+                    eprintln!("gui: state round-trip {}", if ok { "OK" } else { "FAILED" });
+                    return;
+                }
+                sdl::SC_P => {
+                    self.paused = !self.paused;
+                    if self.paused {
+                        self.release_all();
+                    }
+                    return;
+                }
+                sdl::SC_TAB => {
+                    self.fast = !self.fast;
+                    return;
+                }
+                sdl::SC_F8 => {
+                    // C++: F8 writes to the configured path or the default
+                    // name; the exit-time write only happens when a path was
+                    // configured.
+                    if self.screenshot_path.is_empty() {
+                        self.write_screenshot("gui_screenshot.ppm");
+                    } else {
+                        let p = self.screenshot_path.clone();
+                        self.write_screenshot(&p);
+                    }
+                    return;
+                }
+                sdl::SC_EQUALS | sdl::SC_KP_PLUS => {
+                    if self.scale < 5 {
+                        self.scale += 1;
+                        self.resize_window();
+                    }
+                    return;
+                }
+                sdl::SC_MINUS => {
+                    if self.scale > 1 {
+                        self.scale -= 1;
+                        self.resize_window();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for &(ksc, key) in KEY_BINDS.iter() {
+            if sc == ksc {
+                self.set_key(key, down);
+                return;
+            }
+        }
+    }
+}
+
+fn base_name(p: &str) -> String {
+    match p.rfind('/') {
+        Some(i) => p[i + 1..].to_string(),
+        None => p.to_string(),
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "usage: gba_gui <rom.gba> [options]\n\
+         \x20 --scale N          integer window scale 1..5 (default 3)\n\
+         \x20 --frames N         run exactly N frames then exit (headless mode)\n\
+         \x20 --screenshot PATH  write a 240x160 PPM screenshot at exit (and F8)\n\
+         \x20 --audio on|off     force the SDL audio device on/off\n\
+         \x20 --fast             start uncapped (Tab toggles)\n\
+         \x20 --throttle         throttle to ~59.73 fps in --frames mode\n\
+         \x20 --press A,B,UP     hold keys during the run (verification helper)\n\
+         \x20 --state PATH       savestate file (default <rom>.gstate)\n\
+         \x20 --inject-key SC,..  push synthetic key events (FFI-path test seam)\n"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut rom_path = String::new();
+    let mut frames_target = 0u32;
+    let mut scale = 3i32;
+    let mut screenshot_path = String::new();
+    let mut state_path = String::new();
+    let mut audio_force = false;
+    let mut audio_on = true;
+    let mut fast = false;
+    let mut throttle = false;
+    let mut press_queue: Vec<u16> = Vec::new();
+    let mut inject_queue: Vec<u32> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].clone();
+        macro_rules! next {
+            ($what:expr) => {{
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("gui: {} needs a value", $what);
+                    std::process::exit(2);
+                }
+                args[i].clone()
+            }};
+        }
+        if a == "--help" || a == "-h" {
+            usage();
+            return;
+        } else if a == "--scale" {
+            let v: i32 = next!("--scale").parse().unwrap_or(3);
+            scale = v.clamp(1, 5);
+        } else if a == "--frames" {
+            frames_target = next!("--frames").parse().unwrap_or(0);
+        } else if a == "--screenshot" {
+            screenshot_path = next!("--screenshot");
+        } else if a == "--audio" {
+            let v = next!("--audio");
+            audio_force = true;
+            audio_on = v == "on" || v == "1" || v == "true";
+        } else if a == "--fast" {
+            fast = true;
+        } else if a == "--throttle" {
+            throttle = true;
+        } else if a == "--press" {
+            let list = next!("--press");
+            for name in list.split(',') {
+                match press_key(name) {
+                    Some(key) => press_queue.push(key),
+                    None => {
+                        if !name.is_empty() {
+                            eprintln!("gui: unknown --press key '{}'", name);
+                        }
+                    }
+                }
+            }
+        } else if a == "--inject-key" {
+            let list = next!("--inject-key");
+            for s in list.split(',') {
+                if let Ok(sc) = s.trim().parse::<u32>() {
+                    inject_queue.push(sc);
+                }
+            }
+        } else if a == "--state" {
+            state_path = next!("--state");
+        } else if !a.is_empty() && !a.starts_with('-') {
+            rom_path = a;
+        } else {
+            eprintln!("gui: unknown option '{}'", a);
+            usage();
+            std::process::exit(2);
+        }
+        i += 1;
+    }
+    if rom_path.is_empty() {
+        eprintln!("gui: a ROM path is required");
+        usage();
+        std::process::exit(2);
+    }
+
+    let t0 = std::time::Instant::now();
+    // Boot the machine first (C++: gba_new + gba_load_rom before SDL).
+    // The Gui OWNS the machine (like C++ Gui owns Gba*) -- it is never
+    // moved after creation, which the audio-callback raw pointer relies on.
+    let machine_mutex = Mutex::new(Machine::new());
+    {
+        let mut m = machine_mutex.lock().unwrap();
+        if !m.boot(&rom_path, &gba_core::machine::SavOpts::default()) {
+            eprintln!("gui: cannot load ROM '{}'", rom_path);
+            std::process::exit(1);
+        }
+    }
+    let rom_name = base_name(&rom_path);
+    if state_path.is_empty() {
+        state_path = format!("{}.gstate", rom_path);
+    }
+
+    // --- SDL init ----------------------------------------------------------
+    // Video + events are mandatory. Audio is best-effort (8887b4c lesson).
+    let rc = unsafe { sdl::SDL_Init(sdl::SDL_INIT_VIDEO | sdl::SDL_INIT_EVENTS) };
+    if rc != 0 {
+        eprintln!("gui: SDL_Init failed: {}", sdl::last_error());
+        std::process::exit(2);
+    }
+    let audio_available = unsafe { sdl::SDL_InitSubSystem(sdl::SDL_INIT_AUDIO) } == 0;
+    if !audio_available {
+        eprintln!(
+            "gui: audio subsystem unavailable ({}) -- continuing with manual pump",
+            sdl::last_error()
+        );
+    }
+    unsafe {
+        let name = std::ffi::CString::new("SDL_HINT_RENDER_SCALE_QUALITY").unwrap();
+        let val = std::ffi::CString::new("0").unwrap(); // nearest filter
+        sdl::SDL_SetHint(name.as_ptr(), val.as_ptr());
+    }
+    let title = format!("gba_gui -- {}", rom_name);
+    let win = unsafe {
+        let c = std::ffi::CString::new(title).unwrap();
+        sdl::SDL_CreateWindow(
+            c.as_ptr(),
+            -1, // SDL_WINDOWPOS_CENTERED
+            -1,
+            240 * scale,
+            160 * scale,
+            sdl::SDL_WINDOW_SHOWN,
+        )
+    };
+    if win.is_null() {
+        eprintln!(
+            "gui: cannot create window: {} (set SDL_VIDEODRIVER=dummy for headless)",
+            sdl::last_error()
+        );
+        unsafe { sdl::SDL_Quit() };
+        std::process::exit(2);
+    }
+    let ren = unsafe { sdl::SDL_CreateRenderer(win, -1, sdl::SDL_RENDERER_SOFTWARE) };
+    if ren.is_null() {
+        eprintln!("gui: cannot create renderer: {}", sdl::last_error());
+        unsafe {
+            sdl::SDL_DestroyWindow(win);
+            sdl::SDL_Quit()
+        };
+        std::process::exit(2);
+    }
+    let tex = unsafe {
+        sdl::SDL_CreateTexture(
+            ren,
+            sdl::SDL_PIXELFORMAT_ARGB8888,
+            sdl::SDL_TEXTUREACCESS_STREAMING,
+            240,
+            160,
+        )
+    };
+    if tex.is_null() {
+        eprintln!("gui: cannot create texture: {}", sdl::last_error());
+        unsafe {
+            sdl::SDL_DestroyRenderer(ren);
+            sdl::SDL_DestroyWindow(win);
+            sdl::SDL_Quit()
+        };
+        std::process::exit(2);
+    }
+
+    let mut gui = Gui {
+        machine: machine_mutex,
+        win,
+        ren,
+        tex,
+        dev: 0,
+        pump_samples: 0,
+        held: 0,
+        press_queue,
+        inject_queue,
+        frames_target,
+        frames_run: 0,
+        fast,
+        paused: false,
+        quit: false,
+        fullscreen: false,
+        scale,
+        rom_name,
+        state_path,
+        screenshot_path: screenshot_path.clone(),
+        t0,
+        emu_ms_ema: 0.0,
+    };
+
+    // Held keys from --press (applied after the ROM exists).
+    let presses = gui.press_queue.clone();
+    for &key in presses.iter() {
+        gui.set_key(key, true);
+    }
+    // Test seam: synthetic keydowns through the real event queue.
+    let injects = gui.inject_queue.clone();
+    for &sc in injects.iter() {
+        let mut ev = sdl::SDL_Event::new();
+        ev.ty = sdl::SDL_KEYDOWN;
+        ev.set_key_scancode(sc);
+        ev.set_key_state(1); // SDL_PRESSED
+        unsafe { sdl::SDL_PushEvent(&mut ev) };
+    }
+
+    // Audio device: interactive defaults ON; --frames mode defaults OFF
+    // (the dummy audio driver never calls back -- the manual pump proves
+    // the drain path instead). --audio on|off forces either way.
+    let frames_mode = frames_target > 0;
+    let want_device = audio_available && (if audio_force { audio_on } else { !frames_mode });
+    // Pointer to the Gui-owned machine mutex, for the audio callback. The
+    // Gui is never moved after this point (only mutated through &mut).
+    let machine_ptr: *const Mutex<Machine> = &gui.machine;
+    let mut audio_ctx: Option<Box<AudioCtx>> = None;
+    if want_device {
+        // Box::leak transfers ownership ONCE (the old `Box::new` +
+        // `&mut *ctx` + later `Box::from_raw` pattern created a SECOND
+        // owner and double-freed the ctx -- use-after-free, caught by the
+        // SDL_AUDIODRIVER=dummy test showing garbage counters).
+        let ctx: &mut AudioCtx = Box::leak(Box::new(AudioCtx {
+            machine: machine_ptr,
+            cb_count: AtomicU64::new(0),
+            cb_samples: AtomicU64::new(0),
+            cb_underruns: AtomicU64::new(0),
+        }));
+        let ctx_ptr: *mut AudioCtx = ctx;
+        let spec = sdl::SDL_AudioSpec {
+            freq: 48000,
+            format: sdl::AUDIO_S16SYS,
+            channels: 1,
+            silence: 0,
+            samples: 512,
+            padding: 0,
+            size: 0,
+            callback: Some(audio_callback),
+            userdata: ctx_ptr as *mut std::os::raw::c_void,
+        };
+        let mut have = sdl::SDL_AudioSpec {
+            freq: 0,
+            format: 0,
+            channels: 0,
+            silence: 0,
+            samples: 0,
+            padding: 0,
+            size: 0,
+            callback: None,
+            userdata: std::ptr::null_mut(),
+        };
+        let dev = unsafe { sdl::SDL_OpenAudioDevice(std::ptr::null(), 0, &spec, &mut have, 0) };
+        if dev == 0 {
+            eprintln!(
+                "gui: audio device unavailable ({}) -- manual pump",
+                sdl::last_error()
+            );
+        } else {
+            gui.dev = dev;
+            unsafe { sdl::SDL_PauseAudioDevice(dev, 0) }; // resume = unpause(0)
+                                                          // Keep the ctx alive for the device lifetime; reclaimed at
+                                                          // shutdown (after SDL_CloseAudioDevice).
+            audio_ctx = Some(unsafe { Box::from_raw(ctx_ptr) });
+        }
+        // If the device failed, ctx is dropped here -- the callback can
+        // never run (device never opened).
+    }
+
+    // --- main loop ------------------------------------------------------------
+    let do_throttle = throttle || !frames_mode; // interactive = throttled
+    let mut next_frame = std::time::Instant::now();
+    let frame_period = std::time::Duration::from_secs_f64(FRAME_MS / 1000.0);
+
+    while !gui.quit {
+        let mut ev = sdl::SDL_Event::new();
+        while unsafe { sdl::SDL_PollEvent(&mut ev) } != 0 {
+            gui.handle_event(&ev);
+            if gui.quit {
+                break;
+            }
+        }
+        if gui.quit {
+            break;
+        }
+        if frames_mode && gui.frames_run >= gui.frames_target {
+            break;
+        }
+        if gui.paused {
+            unsafe { sdl::SDL_Delay(10) };
+            continue;
+        }
+
+        let t_f = std::time::Instant::now();
+        {
+            let mut m = gui.machine.lock().unwrap();
+            m.run_frame();
+        }
+        gui.frames_run += 1;
+        let emu_ms = t_f.elapsed().as_secs_f64() * 1000.0;
+        gui.emu_ms_ema = if gui.emu_ms_ema == 0.0 {
+            emu_ms
+        } else {
+            gui.emu_ms_ema * 0.9 + emu_ms * 0.1
+        };
+
+        if gui.dev == 0 {
+            gui.pump_audio_manual();
+        }
+        gui.present_frame();
+        if gui.frames_run.is_multiple_of(60) {
+            gui.update_title();
+        }
+
+        if do_throttle && !gui.fast {
+            next_frame += frame_period;
+            let now = std::time::Instant::now();
+            if next_frame > now {
+                std::thread::sleep(next_frame - now);
+            } else {
+                next_frame = now; // behind: resync, no catch-up burst
+            }
+        }
+    }
+
+    // --- shutdown -------------------------------------------------------------
+    gui.update_title();
+    let exit_shot: String = gui.screenshot_path.clone();
+    gui.write_screenshot(&exit_shot);
+    // Order matters: pause + close the device FIRST (guarantees the
+    // callback never runs again), only then read and free the ctx.
+    if gui.dev != 0 {
+        unsafe {
+            sdl::SDL_PauseAudioDevice(gui.dev, 1);
+            sdl::SDL_CloseAudioDevice(gui.dev);
+        }
+    }
+    let (cb, samples, underruns) = match audio_ctx.take() {
+        Some(ctx) => {
+            let (c, s, u) = (
+                ctx.cb_count.load(SeqCst),
+                ctx.cb_samples.load(SeqCst),
+                ctx.cb_underruns.load(SeqCst),
+            );
+            drop(ctx);
+            (c, s, u)
+        }
+        None => (0, 0, 0),
+    };
+    let cycles = gui.machine.lock().unwrap().cpu.cycles;
+    println!(
+        "gui: frames={} cycles={} audio{{callbacks={} samples={} underruns={} pumped={}}} emuMs/frame~{:.2}",
+        gui.frames_run, cycles, cb, samples, underruns, gui.pump_samples, gui.emu_ms_ema
+    );
+    unsafe {
+        sdl::SDL_DestroyTexture(gui.tex);
+        sdl::SDL_DestroyRenderer(gui.ren);
+        sdl::SDL_DestroyWindow(gui.win);
+        sdl::SDL_Quit();
+    }
+}

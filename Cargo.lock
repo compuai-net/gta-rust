@@ -65,6 +65,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gba-gui"
+version = "0.1.0"
+dependencies = [
+ "gba-core",
+]
+
+[[package]]
 name = "gba-tests"
 version = "0.1.0"
 dependencies = [
