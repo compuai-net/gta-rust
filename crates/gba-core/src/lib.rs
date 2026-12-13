@@ -21,6 +21,7 @@ pub mod cart;
 pub mod cart_save;
 pub mod cpu;
 pub mod dma;
+pub mod driver;
 pub mod machine;
 pub mod mmio;
 pub mod ppu;

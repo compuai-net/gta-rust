@@ -1,0 +1,11 @@
+[package]
+name = "gba-cli"
+description = "Headless GBA driver (Rust rewrite of gba-emulator/src/cli/main.cpp)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gba-core = { path = "../gba-core" }
+png = "0.17"

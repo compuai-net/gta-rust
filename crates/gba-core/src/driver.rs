@@ -1,0 +1,293 @@
+//! driver.rs -- native Rust-API orchestration (Rust rewrite of
+//! gba-emulator/src/core/gba.cpp `gba_run`, the old `gba.h` C-API core).
+//!
+//! Phase 6: the C-API boundary ("GUI sees only gba.h") becomes a crate
+//! boundary -- UIs (CLI, later GUI) consume `gba-core` publicly and only
+//! through this module plus `Machine`. Diagnostic side effects (cart:,
+//! sav:, ewram test:, savestate:, dump: lines) and the env-gated hooks
+//! (GBA_TRACE_INSTR, GBA_HEARTBEAT, GBA_DUMP_MEM) are reproduced with the
+//! exact C++ formats so golden-adjacent tooling keeps working.
+//!
+//! NOT ported yet (C++ diagnostics, Windows-debug specific): GBA_CORRUPT_WATCH
+//! (ring-buffer corruption watchdog) -- add on demand.
+
+use std::io::Write;
+use std::time::Instant;
+
+use crate::machine::{Machine, SavOpts, K_FB_H, K_FB_W};
+use crate::ppu::K_FRAME_CYCLES;
+use crate::trace::{classify_mem, TraceInfo, TraceSink};
+
+/// C++ `gba::Config`.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub rom_path: String,
+    /// frames to run (default 60).
+    pub frames: u32,
+    /// 0 = frames * 280_896 cycle budget.
+    pub max_cycles: u32,
+    pub trace_path: String,
+    pub dump_ewram: bool,
+    /// empty -> <rom_path>.sav.
+    pub sav_path: String,
+    /// ""/auto = sniff; else sram/flash/eeprom4k/eeprom8k/none.
+    pub save_type: String,
+    pub sav_size: u32,
+    pub save_state_path: String,
+    pub load_state_path: String,
+    pub bench: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            rom_path: String::new(),
+            frames: 60,
+            max_cycles: 0,
+            trace_path: String::new(),
+            dump_ewram: false,
+            sav_path: String::new(),
+            save_type: String::new(),
+            sav_size: 0,
+            save_state_path: String::new(),
+            load_state_path: String::new(),
+            bench: false,
+        }
+    }
+}
+
+/// C++ `gba::Result`.
+#[derive(Debug, Default)]
+pub struct Result {
+    pub cycles: u64,
+    pub frames: u64,
+    /// 240*160 BGR555 framebuffer words.
+    pub fb: Vec<u32>,
+    /// drained audio ring (48 kHz mono s16).
+    pub audio: Vec<i16>,
+    pub save_media: String,
+    pub save_written: bool,
+    pub real_seconds: f64,
+}
+
+fn base_name(p: &str) -> String {
+    match p.rfind('/') {
+        Some(i) => p[i + 1..].to_string(),
+        None => p.to_string(),
+    }
+}
+
+/// The full run, mirroring C++ `gba_run` step for step. Returns the exit
+/// code (0 ok, 1 ROM load failure, 2 EWRAM self-test mismatch, 3 state I/O)
+/// and fills `res` (the C++ out-parameter).
+pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
+    let mut m = Machine::new();
+    let sav = SavOpts {
+        path: cfg.sav_path.clone(),
+        force_type: cfg.save_type.clone(),
+        force_size: cfg.sav_size,
+    };
+    if !m.boot(&cfg.rom_path, &sav) {
+        eprintln!("error: cannot load ROM '{}'", cfg.rom_path);
+        return 1;
+    }
+    let force_valid = !cfg.save_type.is_empty() && cfg.save_type != "auto";
+
+    // --- cartridge header + .sav status (C++ gba.cpp Step 06/11 output) ---
+    m.cart.save_type = if m.sav_loaded {
+        m.bus.cart_save().media().name().to_string()
+    } else if force_valid {
+        cfg.save_type.clone()
+    } else {
+        "auto".to_string()
+    };
+    if m.sav_loaded {
+        let cs = m.bus.cart_save();
+        eprintln!(
+            "sav: loaded {} (media={} size={})",
+            m.sav_path,
+            cs.media().name(),
+            cs.size()
+        );
+    }
+    if m.cart.valid {
+        eprintln!(
+            "cart: title=\"{}\" code=\"{}\" size={} save={} checksum={} fixed=0x{:02X}({})",
+            m.cart.title_str(),
+            m.cart.game_code_str(),
+            m.cart.rom_size,
+            m.cart.save_type,
+            if m.cart.checksum_ok { "OK" } else { "BAD" },
+            m.cart.fixed,
+            if m.cart.fixed_ok { "OK" } else { "BAD" },
+        );
+    } else {
+        eprintln!("cart: header too small ({} bytes)", m.cart.rom_size);
+    }
+
+    // --- trace sink (Step 02) ---
+    // The sink lives in a RefCell so the bus trace closure (FnMut, stored in
+    // the Bus) can feed it while the driver keeps handle to close() at the
+    // end -- the C++ TraceSink* pointer plays exactly this role.
+    let trace_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<TraceSink>));
+    if !cfg.trace_path.is_empty() {
+        let info = TraceInfo {
+            rom_name: base_name(&cfg.rom_path),
+            frames: cfg.frames,
+        };
+        match TraceSink::open(&cfg.trace_path, &info) {
+            Ok(s) => *trace_cell.borrow_mut() = Some(s),
+            Err(_) => {
+                eprintln!("warning: cannot open trace file '{}'", cfg.trace_path);
+            }
+        }
+    }
+    if trace_cell.borrow().is_some() {
+        // C++: trace.mem(mmio ? "MMIO" : "MEM", w, a, s, v, pc) with the
+        // 0x04000000..0x04000400 MMIO window.
+        let cell = trace_cell.clone();
+        m.bus.set_mem_trace(move |t| {
+            let kind = classify_mem(t.addr);
+            if let Some(sink) = cell.borrow_mut().as_mut() {
+                sink.mem(kind, t.is_write, t.addr, t.size, t.val, t.pc);
+            }
+        });
+    }
+
+    // --- scripted Bus self-test (validates trace + memory plumbing) ---
+    if cfg.dump_ewram {
+        m.bus.write32(0x0200_0000, 0xDEAD_BEEF, 0);
+        let got = m.bus.read32(0x0200_0000, 0, true);
+        m.bus.write32(0x0200_0004, 0x1234_5678, 0);
+        let got2 = m.bus.read32(0x0200_0004, 0, true);
+        eprintln!(
+            "ewram test: 0xDEADBEEF {}, 0x12345678 {}",
+            if got == 0xDEAD_BEEF { "OK" } else { "MISMATCH" },
+            if got2 == 0x1234_5678 {
+                "OK"
+            } else {
+                "MISMATCH"
+            },
+        );
+        if got != 0xDEAD_BEEF || got2 != 0x1234_5678 {
+            return 2;
+        }
+    }
+
+    // --- env-gated instruction trace (golden-safe) ---
+    // RefCell so the FnMut stored in cpu.trace_instr can keep feeding the
+    // sink; the sink flushes on drop.
+    if let Ok(ipath) = std::env::var("GBA_TRACE_INSTR") {
+        if !ipath.is_empty() {
+            let info = TraceInfo {
+                rom_name: base_name(&cfg.rom_path),
+                frames: cfg.frames,
+            };
+            if let Ok(sink) = TraceSink::open(&ipath, &info) {
+                let sink = std::cell::RefCell::new(sink);
+                m.cpu.trace_instr = Some(Box::new(move |pc, _raw, r, cpsr| {
+                    sink.borrow_mut().instr(pc, false, cpsr, r)
+                }));
+            }
+        }
+    }
+
+    // --- env-gated heartbeat ---
+    let hb_every: u64 = std::env::var("GBA_HEARTBEAT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    // --- Step 12: --load-state overrides the BIOS-less reset; --frames then
+    // runs that many MORE frames from the restored cycle count ---
+    let mut base_cycles: u64 = 0;
+    if !cfg.load_state_path.is_empty() {
+        if let Err(e) = m.load_state_file(&cfg.load_state_path) {
+            eprintln!("error: {}", e);
+            return 3;
+        }
+        base_cycles = m.cpu.cycles;
+        eprintln!(
+            "savestate: loaded {} (resuming at cycle {})",
+            cfg.load_state_path, base_cycles
+        );
+    }
+
+    let budget = base_cycles
+        + if cfg.max_cycles != 0 {
+            cfg.max_cycles as u64
+        } else {
+            cfg.frames as u64 * K_FRAME_CYCLES
+        };
+    // Step 13: wall-clock timing of the emulation loop.
+    let t_start = Instant::now();
+    m.run_to_cycle(budget, hb_every);
+    let real_seconds = t_start.elapsed().as_secs_f64();
+    let cycles = m.cpu.cycles;
+
+    // --- env-gated raw memory dump (IWRAM+EWRAM+VRAM+OAM+Palette) ---
+    if let Ok(dpath) = std::env::var("GBA_DUMP_MEM") {
+        if !dpath.is_empty() {
+            let ranges: [(u32, u32); 5] = [
+                (0x0300_0000, 0x0000_8000), // IWRAM (32K)
+                (0x0200_0000, 0x0004_0000), // EWRAM (256K)
+                (0x0600_0000, 0x0001_8000), // VRAM (96K)
+                (0x0700_0000, 0x0000_0400), // OAM (1K)
+                (0x0500_0000, 0x0000_0400), // Palette (1K)
+            ];
+            let mut buf: Vec<u8> = Vec::new();
+            for &(base, len) in &ranges {
+                for off in (0..len).step_by(4) {
+                    let w = m.bus.read32(base + off, 0, false);
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            match std::fs::File::create(&dpath) {
+                Ok(mut f) => {
+                    let _ = f.write_all(&buf);
+                    eprintln!("dump: wrote {} (IWRAM 32K + EWRAM 256K)", dpath);
+                }
+                Err(_) => eprintln!("dump: cannot open {}", dpath),
+            }
+        }
+    }
+
+    // --- Step 12: --save-state writes the full machine state after the run ---
+    if !cfg.save_state_path.is_empty() {
+        match m.save_state_file(&cfg.save_state_path) {
+            Ok(()) => eprintln!(
+                "savestate: wrote {} ({} cycles)",
+                cfg.save_state_path, m.cpu.cycles
+            ),
+            Err(e) => eprintln!("error: {}", e),
+        }
+    }
+
+    // --- Step 11: auto-save on clean exit when the cart media was written ---
+    res.save_media = m.bus.cart_save().media().name().to_string();
+    if m.bus.cart_save().dirty() {
+        res.save_written = m.bus.cart_save().save_file(&m.sav_path);
+        if res.save_written {
+            eprintln!("sav: wrote {} (media={})", m.sav_path, res.save_media);
+        }
+    }
+
+    // Framebuffer: the PPU's 240x160 RGB555 words (Step 06).
+    res.fb = m.fb().to_vec();
+    debug_assert_eq!(res.fb.len(), K_FB_W * K_FB_H);
+    m.ring.drain(&mut res.audio);
+    if let Some(mut t) = trace_cell.borrow_mut().take() {
+        t.close();
+    }
+    res.cycles = cycles;
+    res.frames = res.cycles / K_FRAME_CYCLES;
+    res.real_seconds = real_seconds;
+    0
+}
+
+/// Convenience wrapper (the C++ out-parameter `res` becomes a returned tuple).
+pub fn run(cfg: &Config) -> (i32, Result) {
+    let mut res = Result::default();
+    let rc = gba_run(cfg, &mut res);
+    (rc, res)
+}

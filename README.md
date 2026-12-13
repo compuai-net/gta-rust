@@ -10,13 +10,29 @@ neu in Rust implementieren.
 
 ## Status
 - [x] Evaluierung / Migrationsplan (Phase 0)
-- [ ] Phase 1: Toolchain + Skelett + FFI-Referenzorakel
-- [ ] Phase 2: APU-Pilot (erstes Modul, WAV-Golden-Verifikation)
-- [ ] Phase 3: CPU/MMU/Timing (schwerste Stufe)
-- [ ] Phase 4: PPU (Modi 0–5) + DMA/Bus
-- [ ] Phase 5: Timer, Cart-Medien, Savestates
-- [ ] Phase 6: CLI/GUI/API-Frontends (rust-idiomatisch)
+- [x] Phase 1: Toolchain + Workspace-Skelett
+- [x] Phase 2: APU-Pilot (23/23 WAV-Golden-Parität)
+- [x] Phase 3: CPU/MMU/Timing (ARM+THUMB, Bus/MMIO, Trace-Vertrag byte-identisch)
+- [x] Phase 4: PPU (Modi 0–5) + DMA/Bus/Timer (7/7 Golden-Renders pixelgenau)
+- [x] Phase 5: Cart-Medien + Savestates (96/96 Cart, Blob SHA256-identisch)
+- [x] Phase 6a: CLI + native Rust-API (82/82 Suite, CLI-Goldens byte-/pixel-identisch)
+- [ ] Phase 6b: GUI (sdl2-Crate, headless-Parität AE=0)
 - [ ] Phase 7: parity-complete + Release
+
+## `gba-cli` — Headless-Treiber (Phase 6a)
+
+Rust-Rewrite des C++-`gba_cli`; Argumente, Exit-Codes und Ausgabeformate sind
+1:1 kompatibel (Tooling wie `scripts/run-tests.sh` funktioniert unverändert):
+
+```sh
+cargo build -p gba-cli
+target/debug/gba-cli --rom tests/roms/scroll.gba --frames 10 \
+    --png out.png --wav out.wav --trace out.log --bench
+```
+
+Opt-in-Details in [`MIGRATION.md`](MIGRATION.md) (Phase 6) und
+`crates/gba-cli/tests/cli_parity.rs` (Golden-Gate: Zyklus-Total, PNG-Pixel,
+WAV-Bytes, Trace-Bytes gegen die C++-Referenz).
 
 Siehe `MIGRATION.md` für Details, Risikobewertung und Aufwands-Schätzung.
 

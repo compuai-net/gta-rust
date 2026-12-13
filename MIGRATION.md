@@ -191,6 +191,23 @@ PPU (1.117), APU (975), Bus (1.662) — zusammen ~9.900 Zeilen Zyklus-exakter Lo
 - GUI-Parität: `--frames N --screenshot x.ppm` im Dummy-Videotreiber,
   AE=0 gegen CLI-Render (bewährtes Headless-GUI-Testmuster).
 
+**Status 6a (2026-12-13): CLI + native API FERTIG** (Commit s. WORKSTATE):
+- `gba-core/src/driver.rs`: native Rust-API — `Config`/`Result`/`gba_run(cfg, res)`
+  + `run(cfg) -> (i32, Result)` (C++-Out-Parameter wird Tupel). Volle
+  `gba.cpp`-Orchestrierung 1:1: Boot, Cart-/sav-Diagnostik (exakte stderr-Formate),
+  Trace-Sink (Rc<RefCell<…>>, wie der C++-Pointer), EWRAM-Selftest,
+  `GBA_TRACE_INSTR`/`GBA_HEARTBEAT`/`GBA_DUMP_MEM`-Env-Hooks, Load/Save-State,
+  Auto-Save. NICHT portiert: `GBA_CORRUPT_WATCH` (Windows-Debug-Ring, bei Bedarf).
+- `crates/gba-cli`: manueller Arg-Parser (C++-Usage-Text, Exit-Codes 0/1/2/3
+  wortgetreu), PNG via `png`-Crate, WAV hand-rolliert → **byte-identisch** zum
+  C++-Golden (stärker als Pixel-Parität; bewusste Abweichung vom clap/image/hound-
+  Plan: Build-Leichtigkeit + exakte WAV-Bytes). Bench-Zeile 1:1.
+- Gate `cli_parity.rs` **7/7**: 8 ROMs × (Zyklus-Total + PNG-Pixel + WAV-Bytes),
+  Trace-Bytes (dummy/scroll, mit `--dump-ewram` aufgezeichnet — empirisch am
+  C++-CLI verifiziert), Bench, Savestate-CLI-Roundtrip, Cart-.sav-Wiring,
+  Error-Paths, Help. Goldens nach `crates/gba-cli/golden/` kopiert (18 Dateien).
+- Suite **82/82**, clippy 0, fmt sauber. **6b (GUI/SDL2) offen** — nächster Schritt.
+
 ### Phase 7 — Parity-Complete, Perf, Release (~3–5 Tage)
 - Kompletter Golden-Lauf (alle 11 PNGs + WAVs + Traces) auf allen 3 Build-Pfaden
   (Linux/GCC, Windows/MSVC-MinGW, macOS optional).
