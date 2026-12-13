@@ -1,0 +1,25 @@
+//! gba-core: Game Boy Advance emulator core (Rust rewrite of gba-emulator/src/core).
+//!
+//! Module layout mirrors the C++ reference (Parallel-Orakel):
+//!   cpu      -> ARM7TDMI/THUMB, registers, IRQ dispatch      (src/core/cpu.{hpp,cpp})
+//!   mmu      -> address decode, waitstates, BIOS mapping     (src/core/mmu.cpp)
+//!   bus      -> IO register registry + live routing          (src/core/bus.cpp)
+//!   ppu      -> display modes 0-5, OBJ tiles, window/fade    (src/core/ppu.cpp)
+//!   apu      -> 4-channel PSG + mixer (48 kHz)               (src/core/apu.cpp)   [PILOT MODULE]
+//!   dma      -> DMA channels, busy-bit semantics             (src/core/dma.hpp)
+//!   timers   -> timer 0-3, cascading, IRQs                   (src/core/timers)
+//!   cart     -> SRAM / Flash(CFI) / EEPROM                   (src/core/eeprom.hpp etc.)
+//!   savestate-> GBASTATE format v1                           (src/core/savestate.cpp)
+//!
+//! Golden contract: every ported module must reproduce the C++ goldens byte-exactly
+//! (tests/golden in the C++ repo: 11 PNGs, WAVs, trace logs).
+
+pub mod apu;
+pub mod bus;
+pub mod cart;
+pub mod cpu;
+pub mod dma;
+pub mod mmu;
+pub mod ppu;
+pub mod savestate;
+pub mod timers;

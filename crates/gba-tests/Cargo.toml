@@ -1,0 +1,10 @@
+[package]
+name = "gba-tests"
+description = "Golden-parity test harness (Rust core vs. C++ reference outputs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+gba-core = { path = "../gba-core" }
