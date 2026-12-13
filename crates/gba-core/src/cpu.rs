@@ -1346,7 +1346,15 @@ impl Cpu {
                 }
                 self.r[13] = sp.wrapping_add(4 * (n + if p { 1 } else { 0 }));
                 if pc_in {
-                    next = pc_val;
+                    // Bit0 convention (ARMv7/GBATEK): a Thumb return address in
+                    // LR carries bit0=1. POP{PC} must mask it -- Thumb executes at
+                    // even halfword addresses and r[15] is maintained as addr+8, so
+                    // an unmasked odd pc_val would make the next fetch land on an
+                    // ODD address (misaligned garbage decode -> runaway stores). BX
+                    // and MOV PC,Rm already mask bit0. Found via Zelda: The Minish
+                    // Cap (EU): epilogue `pop {r4,pc}` @0x8056086 returned to
+                    // LR=0x8055f77 -> fetch @odd 0x8055f77 -> garbage writes.
+                    next = pc_val & !1u32;
                     cost = 1 + (n + 1);
                 } else {
                     cost = 1 + n;
