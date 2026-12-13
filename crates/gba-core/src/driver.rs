@@ -36,6 +36,8 @@ pub struct Config {
     pub save_state_path: String,
     pub load_state_path: String,
     pub bench: bool,
+    /// Real GBA BIOS image path ("" = BIOS-less shim, default).
+    pub bios_path: String,
 }
 
 impl Default for Config {
@@ -52,6 +54,7 @@ impl Default for Config {
             save_state_path: String::new(),
             load_state_path: String::new(),
             bench: false,
+            bios_path: String::new(),
         }
     }
 }
@@ -82,6 +85,10 @@ fn base_name(p: &str) -> String {
 /// and fills `res` (the C++ out-parameter).
 pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     let mut m = Machine::new();
+    if !cfg.bios_path.is_empty() && !m.load_bios(&cfg.bios_path) {
+        eprintln!("error: cannot load BIOS '{}'", cfg.bios_path);
+        return 1;
+    }
     let sav = SavOpts {
         path: cfg.sav_path.clone(),
         force_type: cfg.save_type.clone(),

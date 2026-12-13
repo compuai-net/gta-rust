@@ -93,6 +93,15 @@ impl Machine {
     /// bus.loadRom + cart.parse + .sav resolution + BIOS-less reset -- the
     /// exact sequence gba_run used before Step 14. false = ROM could not be
     /// loaded (C++ `Machine::boot`).
+    /// Load a real GBA BIOS image from disk (emibios / gba_bios.bin). Must be
+    /// called before boot(); boot() then enters at the BIOS reset vector.
+    pub fn load_bios(&mut self, path: &str) -> bool {
+        match std::fs::read(path) {
+            Ok(data) => self.bus.load_bios(&data),
+            Err(_) => false,
+        }
+    }
+
     pub fn boot(&mut self, rom_path: &str, sav: &SavOpts) -> bool {
         self.rom_path = rom_path.to_string();
         if !self.bus.load_rom(rom_path) {
@@ -120,6 +129,17 @@ impl Machine {
         // 0x03007FE0; PC = cart entry branch; IME off; CPSR.I unmasked --
         // commercial carts never clear CPSR.I themselves and rely on VBlank
         // IRQs from the first frame (verified against SpongeBob).
+        if self.bus.has_bios() {
+            // Real-BIOS boot (--bios): enter at the BIOS reset vector
+            // 0x00000000. Core convention r[15] == fetch_addr + 8, and
+            // reset(0) sets r[15] = 0x00000008, so the first fetch lands on
+            // 0x00000000. The BIOS performs WRAM init / header check / IRQ
+            // setup and hands off to the cart at 0x08000000.
+            self.cpu.reset(0x0000_0000);
+            self.cpu.ime = false;
+            self.booted = true;
+            return true;
+        }
         self.cpu.reset(0x0800_0000);
         self.cpu.r[13] = 0x0300_7FE0;
         // KNOWN LATENT BUG (documented 2026-12-12, root-cause session

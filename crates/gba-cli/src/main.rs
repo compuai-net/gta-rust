@@ -39,6 +39,7 @@ fn usage() {
          \x20     --sav-size <N>    force backing-store size in bytes (e.g. 128K flash)\n\
          \x20     --save-state <p>  write the full machine state to <p> after the run [Step 12]\n\
          \x20     --load-state <p>  load machine state from <p> at boot, then run --frames more\n\
+         \x20     --bios <path>     real GBA BIOS image (emibios/gba_bios.bin); boot enters at 0x00000000\n\
          \x20     --bench           print wall-clock speed vs. real GBA (Step 13 perf)\n"
     );
 }
@@ -174,6 +175,8 @@ fn main() {
             cfg.load_state_path = need!("--load-state");
         } else if a == "--bench" {
             cfg.bench = true;
+        } else if a == "--bios" {
+            cfg.bios_path = need!("--bios");
         } else {
             eprintln!("error: unknown option '{}'", a);
             usage();

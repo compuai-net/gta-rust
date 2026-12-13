@@ -222,6 +222,11 @@ pub struct Bus {
     cart: CartSave,
     halt_req: bool,
     keys: u16,
+    /// Optional real GBA BIOS image (16 KB) served at 0x00000000. Unset ->
+    /// the BIOS-less shim (default; parity-preserving). Loaded via --bios
+    /// (emibios / a user-supplied gba_bios.bin). NOT part of savestates.
+    bios: [u8; 0x4000],
+    bios_loaded: bool,
 }
 
 impl Default for Bus {
@@ -250,6 +255,8 @@ impl Bus {
             cart: CartSave::new(),
             halt_req: false,
             keys: 0,
+            bios: [0u8; 0x4000],
+            bios_loaded: false,
         }
     }
 
@@ -271,6 +278,41 @@ impl Bus {
     /// a file, but the observable bus behaviour is identical).
     pub fn load_rom_bytes(&mut self, data: Vec<u8>) {
         self.rom = data;
+    }
+
+    /// Load a real GBA BIOS image (16 KB) to serve at 0x00000000 instead of
+    /// the BIOS-less shim. Returns false if the image is empty or oversized.
+    /// Not serialized in savestates; re-load after Machine::new().
+    pub fn load_bios(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() || data.len() > 0x4000 {
+            return false;
+        }
+        self.bios.fill(0);
+        self.bios[..data.len()].copy_from_slice(data);
+        self.bios_loaded = true;
+        // Cold-boot POST state. A real BIOS replacement (emibios) reads
+        // POSTFLG (0x04000300) at its reset vector and branches to the
+        // cold-boot path when POSTFLG != 1. The power-on value the BIOS
+        // observes must therefore be 0. The BIOS-less default registry reset
+        // stays 0x01 (GBATEK) so the C++ savestate-blob parity gate is
+        // untouched; this write only happens on the --bios path.
+        self.mmio.write(0x0400_0300, 1, 0);
+        true
+    }
+
+    /// True when a real BIOS image has been loaded (boot enters at 0x0).
+    pub fn has_bios(&self) -> bool {
+        self.bios_loaded
+    }
+
+    /// Read a word from the BIOS region: the loaded image when present,
+    /// otherwise the BIOS-less shim (byte-identical to the default path).
+    fn bios_read_word(&self, a: u32) -> u32 {
+        if self.bios_loaded && (a as usize) < self.bios.len() {
+            le_word(&self.bios, (a as usize) & !3)
+        } else {
+            bios_word(a)
+        }
     }
 
     pub fn rom(&self) -> &[u8] {
@@ -864,7 +906,7 @@ impl Bus {
         // covers this address runs before the access (Step 06).
         self.dma_drain(a);
         let v = if is_bios(a) {
-            bios_word(a)
+            self.bios_read_word(a)
         } else if is_ewram(a) {
             le_word(&self.ewram, (a & 0x3FFFF) as usize)
         } else if is_iwram(a) {
@@ -900,7 +942,7 @@ impl Bus {
     pub fn read16(&mut self, a: u32, pc: u32, trace: bool) -> u16 {
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         let v: u16 = if is_bios(a) {
-            let w = bios_word(a);
+            let w = self.bios_read_word(a);
             if a & 2 != 0 {
                 (w >> 16) as u16
             } else {
@@ -938,7 +980,7 @@ impl Bus {
     pub fn read8(&mut self, a: u32, pc: u32, trace: bool) -> u8 {
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         let v: u8 = if is_bios(a) {
-            (bios_word(a) >> ((a & 3) * 8)) as u8
+            (self.bios_read_word(a) >> ((a & 3) * 8)) as u8
         } else if is_ewram(a) {
             self.ewram[(a & 0x3FFFF) as usize]
         } else if is_iwram(a) {

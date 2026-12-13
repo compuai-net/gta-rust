@@ -1113,18 +1113,37 @@ impl Cpu {
                     self.r[rdn] = res;
                 }
                 self.set_flags((res >> 31) & 1 != 0, res == 0, c, v);
-            } else if (hw >> 8) == 0x44 || (hw >> 8) == 0x45 {
-                // ADD (register): Rd = Rd + Rm; H = bit7 selects a high
-                // destination. (Best-effort encoding; Step 13.)
-                let h = (hw >> 7) & 1 != 0;
+            } else if (hw >> 8) == 0x44 {
+                // ADD (register) T0/T1 -- capstone-verified: Rm = bits[6:3]
+                // (0-15), Rd = (bit7 ? 8+bits[2:0] : bits[2:0]). Best-effort
+                // (no flag writes; C++/Rust parity, flag behaviour unverified).
                 let rm = ((hw >> 3) & 0xF) as usize;
-                let rd = (hw & 7) as usize;
-                let dst = if h { 8 + rd } else { rd };
-                self.r[dst] = self.r[dst].wrapping_add(self.r[rm]);
+                let rd = (hw & 7) as usize + ((((hw >> 7) & 1) << 3) as usize);
+                self.r[rd] = self.r[rd].wrapping_add(self.r[rm]);
+            } else if (hw >> 8) == 0x45 {
+                // CMP (register) -- capstone-verified: Rm = bits[6:3] (0-15),
+                // Rn = (bit7 ? 8+bits[2:0] : bits[2:0]). Flags only, NO
+                // writeback. Was mis-decoded as ADD together with 0x44xx,
+                // corrupting Rn every execution -- emibios' word-copy loop
+                // (cmp r1, ip = 0x4561) ran away, the boot screen never
+                // handed off and the display stayed white.
+                let rm = ((hw >> 3) & 0xF) as usize;
+                let rn = (hw & 7) as usize + ((((hw >> 7) & 1) << 3) as usize);
+                let a = self.r[rn];
+                let b = self.r[rm];
+                let res = a.wrapping_sub(b);
+                let c = a >= b;
+                let v = ovf_sub(a, b, res);
+                self.set_flags((res >> 31) & 1 != 0, res == 0, c, v);
             } else if (hw >> 8) == 0x46 {
-                // MOV (register), Rm 0-15 (incl PC/LR): Rd = Rm
-                let rm = ((hw >> 3) & 0xF) as usize;
-                let rd = (hw & 7) as usize;
+                // MOV (register) T2 -- capstone-verified layout: 0100 0110,
+                // bit6 selects Rm high (r8-r15), bit7 selects Rd high;
+                // Rm = bits[5:3], Rd = bits[2:0]. 0x46C0 (mov r8, r8) is the
+                // assembler's flag-preserving nop filler -- emibios TPAD nops
+                // hit it; the old 4-bit rm / 3-bit rd decode turned it into
+                // "r0 = r8" and zeroed r0 during RegisterRamReset.
+                let rm = ((hw >> 3) & 7) as usize + ((((hw >> 6) & 1) << 3) as usize);
+                let rd = (hw & 7) as usize + ((((hw >> 7) & 1) << 3) as usize);
                 self.r[rd] = self.r[rm];
             } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 == 0 {
                 // BX: switch instruction set; target = Rm & ~1, T = Rm bit0
