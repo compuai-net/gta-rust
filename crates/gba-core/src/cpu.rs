@@ -819,11 +819,9 @@ impl Cpu {
                 cost = 1;
                 // BIOS-less native SWI service: the SWI number is the byte at
                 // [lr-2] == imm24 >> 16 (retail convention `swi #(n<<16)`).
-                // SWI #6 = Div -> compute it here; every other number is a
-                // no-op (full BIOS = Step 13).
-                if ((w >> 16) & 0xFF) == 6 {
-                    self.svc_div();
-                }
+                // Routed through Cpu::svc_call (swi.rs); unimplemented numbers
+                // stay a no-op (full BIOS = Step 13).
+                self.svc_call(((w >> 16) & 0xFF) as u8, bus);
             } else {
                 // ================= data processing =================
                 cost = self.data_processing(w, &mut next);
@@ -1364,10 +1362,9 @@ impl Cpu {
                 );
                 exception_taken = true;
                 cost = 1;
-                // Thumb SWI number = imm8 (bits[7:0]). SWI #6 = Div.
-                if imm8 == 6 {
-                    self.svc_div();
-                }
+                // Thumb SWI number = imm8 (bits[7:0]). Routed through
+                // Cpu::svc_call (swi.rs); unimplemented numbers stay a no-op.
+                self.svc_call(imm8 as u8, bus);
             } else if cond == 0xE {
                 // UDF (permanently undefined) -- treat as NOP
                 cost = 1;

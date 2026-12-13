@@ -26,5 +26,6 @@ pub mod machine;
 pub mod mmio;
 pub mod ppu;
 pub mod savestate;
+pub mod swi;
 pub mod timers;
 pub mod trace;
