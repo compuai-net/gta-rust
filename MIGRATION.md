@@ -85,6 +85,17 @@ PPU (1.117), APU (975), Bus (1.662) — zusammen ~9.900 Zeilen Zyklus-exakter Lo
   Deferred-Fix) — Rust reproduziert den C++-Stand *inklusive* Eigenheiten, damit
   Goldens matchen. Bereinigungen erst nach parity-complete als separater Schritt.
 
+- **Status (2026-12-13):** Phase 3.1 (CPU ARM+THUMB, Commit `8b82cf8`) und
+  Phase 3.2 (MMU/Bus: `mmio.rs` KTABLE 97 Entries + `bus.rs` Dispatch/MemBus,
+  Commit `a263160`) abgeschlossen — 48/48 Tests, clippy + fmt sauber.
+  **Port-Regression, die 3.2 aufgedeckt hat:** Die C++-Sound-Konstanten
+  (`0x4000060u` = 0x04000060, 7 Hex-Stellen) wurden im Rust-Port als
+  `0x4000_0060` (8 Stellen = 0x40000060) missgruppiert — jede APU-Adresse war
+  16× zu groß, der Bus routete echte Sound-Writes ins Leere. Korrigiert auf
+  `0x0400_00xx` (GBATEK-IO-Basis `0x04000000`); `cpp_table_parity`
+  (bus_mmio.rs) erzwingt jetzt 1:1-Parität der 97 KTABLE-Entries gegen die
+  wortgetreue C++-Kopie `data/mmio_table.inc`.
+
 ### Phase 4 — PPU (Modi 0–5) + Bus/DMA (~1–2 Wochen)
 - `ppu.cpp` (1.117) inkl. der Golden-Deckung: Mode-3-Stride 384 B, Mode-4-Stride
   240 B, Mode-5 320 B; **OBJ-Tile-Wrap in der OBJ-Area** (der SpongeBob-Fix:
