@@ -1202,13 +1202,22 @@ impl Cpu {
             }
             cost = 2;
         }
-        // ---- LDR/STR [Rn, #imm5*4] (op11 12..17; kind=op11>>1: 6 word,7 byte,8 half) ----
+        // ---- LDR/STR [Rn, #imm5] (op11 12..17; kind=op11>>1: 6 word,7 byte,8 half) ----
+        // Offset scale is transfer-width dependent (ARMv4T THUMB, capstone-verified):
+        //   word LDR/STR: imm5*4 | byte LDRB/STRB: imm5*1 | half LDRH/STRH: imm5*2.
+        // (Earlier code used imm5*4 for ALL widths -> STRH/LDRB/STRB offsets doubled/
+        //  quadrupled, misrouting emibios DMA/CNT_H re-arm writes. See boot-screen fix.)
         else if (0xC..=0x11).contains(&op11) {
             let imm5 = (hw >> 6) & 0x1F;
             let rn = ((hw >> 3) & 7) as usize;
             let rt = (hw & 7) as usize;
-            let base = self.r[rn].wrapping_add(imm5 * 4u32);
             let kind = op11 >> 1; // 6=word, 7=byte, 8=half
+            let scale = match kind {
+                6 => 4u32, // word
+                7 => 1u32, // byte
+                _ => 2u32, // half
+            };
+            let base = self.r[rn].wrapping_add(imm5 * scale);
             let is_load = (op11 & 1) != 0;
             if !is_load {
                 if kind == 7 {

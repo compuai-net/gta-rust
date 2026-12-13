@@ -60,3 +60,47 @@
 - Generierte Wort-Arrays programmatisch diffen, nie abtippen.
 - Vor Perf-/Paritätsvergleichen Build-Flags + ≥5 Läufe (Median) prüfen.
 - Goldens/Savestates byte-identisch gegen C++-Referenz, nie nur Round-Trip.
+
+---
+
+## ✅ GELÖST (2026-12-13, Commit nach b5f5acb)
+
+### Root-Cause: THUMB LDR/STR Immediate-Offset-Skalierung
+Der eigentliche Bug war **nicht** im DMA-/Copper-Pfad, sondern im **THUMB-Decoder**
+(`crates/gba-core/src/cpu.rs`): `LDR/STR [Rn, #imm5]` skalierte den Offset mit
+`imm5 * 4` für **alle** Transferbreiten. Laut ARM-Spec gilt:
+- **Word** (B=00): Offset ×4
+- **Byte** (B=01): Offset ×1
+- **Halfword** (B=10): Offset ×2
+
+emibios `boot_screen.s` schreibt Palette/CNT via `strh r1, [r6, #0xa]` und
+`strh r1, [r6, #0x2e]` (r6 = DMA_BASE `0x0400_00B0`). Mit der ×4-Skalierung
+landeten die Writes bei `0x0400_00C4` (= base + 0x14) statt bei
+`0x0400_00B4`/`0x0400_00BE` → **DMA CNT_H wurde nie korrekt rearmed** →
+keine Transfers → Logo blieb als Fragmente auf grau stehen.
+
+**Wichtig:** Der Bug war in **C++ und Rust identisch** (C++ `src/core/cpu.cpp`
+Zeile ~916: `imm5 * 4u` für alle Breiten). Die Golden-Tests deckten ihn nie ab,
+weil kein Golden-ROM den THUMB-Halfword-Immediate-Pfad im BIOS-Kontext auslöst.
+
+### Fix
+`crates/gba-core/src/cpu.rs`: breitenabhängige Skalierung
+(`kind = op11 >> 1`: 6=Word→×4, 7=Byte→×1, sonst Half→×2). Diff: +11/−2.
+
+### Verifikation
+- **bootprobe2** (`cargo run -p gba-core --release --example bootprobe2 -- <rom> <bios>`):
+  Palette-/CNT-Writes landen jetzt auf den korrekten DMA-Adressen; Boot-Screen
+  rendert Wobble + Copper-Fade + Handoff an `ROM_ENTRYPOINT`.
+- **Regression-Test** `crates/gba-tests/tests/thumb_imm_offsets.rs` (6 Tests):
+  pinnt Word/Byte/Half-Immediate-Offsets (incl. der emibios-Muster
+  `[r6, #0xa]`/`[r6, #0x2e]`) — würde den Bug sofort wieder auffliegen lassen.
+- **Volle Suite: 50/50 grün** (golden_render 7/7 pixel-exakt, cpu_thumb, cpu_arm,
+  + 6 neue Regressionstests). Golden-Sets unverändert byte-identisch.
+- **C++-Referenz**: identischer Fix in `gba-emulator/src/core/cpu.cpp` nötig,
+  falls der C++-Emulator jemals echtes emibios-BIOS laufen lassen soll
+  (der C++-Shim umgeht den Pfad derzeit). *Nicht in dieser Session geändert.*
+
+### Lesson (gespeichert)
+THUMB-Immediate-Offsets **niemals** uniform ×4 skalieren — breitenabhängig
+(Word ×4 / Byte ×1 / Half ×2). Paritäts-Tests gegen den eigenen Decoder sind
+zirkulär; Goldwerte aus SPEC/echtem BIOS ableiten.
