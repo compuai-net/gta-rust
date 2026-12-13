@@ -1,0 +1,257 @@
+//! machine.rs -- the interactive machine (Rust rewrite of
+//! gba-emulator/src/core/machine.{hpp,cpp}, Step 14).
+//!
+//! One owner of Bus/PPU/APU/CPU/audio ring with the BIOS-less boot sequence
+//! and the golden-verified cycle loop extracted verbatim from gba_run
+//! (Steps 06-13). The CLI and the public front-end API both drive a
+//! Machine. THE LOOP BODY MUST STAY BYTE-IDENTICAL to the C++ reference or
+//! the goldens break (they were recorded against exactly this sequence).
+//!
+//! # Structural divergence from C++ (documented, observationally neutral)
+//!
+//! * C++ `Machine` owns `Apu apu` and the Bus holds a POINTER to it; the
+//!   Rust Bus OWNS the attached Apu copy (Phase 3.2 `attach_apu` by value).
+//!   The Machine therefore pumps audio through `bus.apu_mut()` -- same
+//!   single instance the Bus routes sound MMIO writes to, so semantics
+//!   match. A refactor to pointer-like sharing is unnecessary.
+//! * C++ wires `ppu(&bus)`/`cpu.bus = &bus` via pointers; the Rust CPU
+//!   takes the bus as a `MemBus` argument to `step()`, and the PPU bus hook
+//!   lands with the Phase 4 PPU port.
+//! * `.sav` handling (C++ `bus.cartSave()` load/force) is a Phase 5 seam.
+//!   With the DEFAULT SavOpts the C++ boot's only effects are resolving
+//!   `savPath` and a failed `loadFile` (no .sav present) -> `sav_loaded =
+//!   false`; the Rust boot reproduces exactly that observable state. Force
+//!   options are ignored until Phase 5 (documented in `boot`).
+
+use crate::apu::Apu;
+use crate::audio::AudioRing;
+use crate::bus::Bus;
+use crate::cart::Cartridge;
+use crate::cpu::Cpu;
+use crate::ppu::{self, Ppu};
+
+/// Optional .sav overrides for boot() (empty = CLI defaults; C++ `SavOpts`).
+#[derive(Debug, Clone, Default)]
+pub struct SavOpts {
+    /// "" -> romPath + ".sav".
+    pub path: String,
+    /// "" / "auto" -> sniff; else sram/flash/eeprom4k/eeprom8k/none.
+    /// PHASE 5 SEAM: ignored until the cart-save port lands.
+    pub force_type: String,
+    pub force_size: u32,
+}
+
+/// The emulator machine (C++ `class Machine`).
+pub struct Machine {
+    pub bus: Bus,
+    pub ppu: Ppu,
+    pub cpu: Cpu,
+    pub ring: AudioRing,
+    pub cart: Cartridge,
+    pub rom_path: String,
+    /// Resolved .sav path used by boot().
+    pub sav_path: String,
+    pub sav_loaded: bool,
+    /// Windows-boot-crash hardening (Option a, 2026-12-12): boot() failing
+    /// must never leave a zeroed CPU that runToCycle()/runFrame() would
+    /// happily step (fetch at r[15]-8 = 0xfffffff8 -- the exact parked
+    /// Windows signature). The guard turns that silent failure into a loud
+    /// refusal.
+    pub booted: bool,
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Framebuffer geometry words (C++ `Machine::kFbW/kFbH`).
+pub const K_FB_W: usize = ppu::FB_W;
+pub const K_FB_H: usize = ppu::FB_H;
+
+impl Machine {
+    pub fn new() -> Self {
+        let mut bus = Bus::new();
+        // C++: bus.attachApu(&apu) -- pointer sharing; Rust: the Bus owns
+        // the single Apu instance (see module docs).
+        bus.attach_apu(Apu::new());
+        Machine {
+            bus,
+            ppu: Ppu::new(),
+            cpu: Cpu::new(),
+            ring: AudioRing::new(AudioRing::SAMPLE_RATE * 2),
+            cart: Cartridge::default(),
+            rom_path: String::new(),
+            sav_path: String::new(),
+            sav_loaded: false,
+            booted: false,
+        }
+    }
+
+    /// bus.loadRom + cart.parse + .sav resolution + BIOS-less reset -- the
+    /// exact sequence gba_run used before Step 14. false = ROM could not be
+    /// loaded (C++ `Machine::boot`).
+    pub fn boot(&mut self, rom_path: &str, sav: &SavOpts) -> bool {
+        self.rom_path = rom_path.to_string();
+        if !self.bus.load_rom(rom_path) {
+            return false;
+        }
+        self.cart.parse(self.bus.rom());
+
+        // Step 11: cartridge backup (.sav). PHASE 5 SEAM: media selection
+        // (existing .sav authoritative > force > lazy sniff) is not ported
+        // yet; the default path resolves savPath exactly like C++ and
+        // reports sav_loaded = false (the C++ loadFile fails without a
+        // .sav file -- same observable state).
+        self.sav_path = if sav.path.is_empty() {
+            format!("{}.sav", rom_path)
+        } else {
+            sav.path.clone()
+        };
+        self.sav_loaded = false;
+
+        // Step 06: real boot, BIOS-less hand-off (exact former gba_run
+        // sequence): regs 0, SVC... (see C++ comment); GBATEK SP_svc
+        // 0x03007FE0; PC = cart entry branch; IME off; CPSR.I unmasked --
+        // commercial carts never clear CPSR.I themselves and rely on VBlank
+        // IRQs from the first frame (verified against SpongeBob).
+        self.cpu.reset(0x0800_0000);
+        self.cpu.r[13] = 0x0300_7FE0;
+        // KNOWN LATENT BUG (documented 2026-12-12, root-cause session
+        // Option a, reproduced FAITHFULLY here -- the golden traces were
+        // recorded WITH it): the core convention is r[15] == fetch_addr + 8
+        // (stepArm fetches at r[15]-8), and reset() already set r[15] =
+        // romBase + 8 = 0x08000008, so the FIRST fetch should land on the
+        // cart entry branch at 0x08000000. This overwrite to 0x08000000
+        // instead makes the first two fetches hit unmapped 0x07fffff8/
+        // 0x07fffffc; OPEN_BUS=0 -> andeq NOPs, harmless on every platform
+        // (deterministic), but wrong and fragile. REMOVING the overwrite
+        // was tested 2026-12-12 on the C++ side: all golden PNGs stay
+        // byte-identical, but scroll/affine trace logs and the fifo_stress
+        // WAV pick up a 2-cycle phase shift -> deferred (needs golden
+        // re-record + user sign-off). The Rust port keeps the bug so the
+        // Instr/Cycle goldens match byte-exactly.
+        self.cpu.r[15] = 0x0800_0000;
+        self.cpu.ime = false;
+        self.cpu.cpsr &= !0x80;
+        self.booted = true;
+        true
+    }
+
+    /// Run until cpu.cycles >= target. Heartbeat diagnostics (the former
+    /// gba_run GBA_HEARTBEAT block, same format) when hb_every > 0.
+    /// C++ `Machine::runToCycle`.
+    pub fn run_to_cycle(&mut self, target: u64, hb_every: u64) {
+        if !self.booted {
+            // Never step a CPU that was never reset: r[] would be zero and
+            // the first fetch would land at 0xfffffff8 (the Windows
+            // parked-CPU signature). Loud refusal instead.
+            eprintln!(
+                "Machine::run_to_cycle: boot() has not succeeded -- refusing to step an un-reset CPU"
+            );
+            return;
+        }
+        let mut last_hb: u64 = 0;
+        while self.cpu.cycles < target {
+            let c = self.cpu.step(&mut self.bus);
+            if c == 0 {
+                break; // defensive: never spin forever
+            }
+            if hb_every != 0 && self.cpu.cycles - last_hb >= hb_every {
+                last_hb = self.cpu.cycles;
+                let pc = self.cpu.r[15].wrapping_sub(8); // r[15] == fetch_addr + 8
+                let in_stub = (0x0300_0000..0x0300_0400).contains(&pc);
+                let ie = self.bus.read16(0x0400_0200, 0, false);
+                let iff = self.bus.read16(0x0400_0202, 0, false);
+                let im = self.bus.read16(0x0400_0208, 0, false);
+                eprintln!(
+                    "{}",
+                    heartbeat_line(
+                        self.cpu.cycles,
+                        pc,
+                        in_stub,
+                        &self.cpu.r,
+                        self.cpu.cpsr & 0xFF,
+                        ie,
+                        iff,
+                        im
+                    )
+                );
+            }
+            self.ppu.step(c);
+            self.bus.step_timers(c); // Step 06: timers run on the master clock
+                                     // Audio: target ~cycles/350 samples (~802/frame at 48 kHz /
+                                     // ~59.73 Hz), CAPPED at the ring capacity (2 s = 96000):
+                                     // pending() is min(total,capacity), so an uncapped larger target
+                                     // is unreachable and this loop would spin forever (the Step 10
+                                     // frame-120 stall fix).
+            let audio_target = self.cpu.cycles / 350;
+            let audio_cap = self.ring.capacity() as u64;
+            let want = if audio_target < audio_cap {
+                audio_target
+            } else {
+                audio_cap
+            };
+            while self.ring.pending() < want {
+                let s = match self.bus.apu_mut() {
+                    Some(apu) => apu.sample_tick(),
+                    None => 0,
+                };
+                self.ring.push(s); // Step 10: APU drives the ring
+            }
+            // Step 10: sound-FIFO refill -- run queued special-timing
+            // (sound) DMA channels when the APU FIFO drops below the refill
+            // threshold.
+            let fifo_low = match self.bus.apu() {
+                Some(apu) => apu.fifo_low(),
+                None => false,
+            };
+            if fifo_low {
+                self.bus.dma_mut().trigger_special();
+            }
+        }
+    }
+
+    /// Run exactly one frame (Ppu::kFrameCycles). Returns cycles executed.
+    /// C++ `Machine::runFrame`.
+    pub fn run_frame(&mut self) -> u64 {
+        let start = self.cpu.cycles;
+        self.run_to_cycle(start + ppu::K_FRAME_CYCLES, 0);
+        self.cpu.cycles - start
+    }
+
+    /// The PPU's 240x160 RGB555 words (Step 06). C++ `Machine::fb`.
+    pub fn fb(&self) -> &[u32; K_FB_W * K_FB_H] {
+        self.ppu.fb()
+    }
+}
+
+/// Heartbeat line builder (pure for testability; C++ Machine::runToCycle
+/// fprintf format):
+/// `[hb] cyc=%llu pc=0x%08x stub=%d r0=0x%08x r1=0x%08x sp=0x%08x cpsr=0x%02x ie=0x%02x if=0x%02x im=%d`
+#[allow(clippy::too_many_arguments)]
+pub fn heartbeat_line(
+    cycles: u64,
+    pc: u32,
+    in_stub: bool,
+    r: &[u32; 16],
+    cpsr_lo: u32,
+    ie: u16,
+    iff: u16,
+    im: u16,
+) -> String {
+    format!(
+        "[hb] cyc={} pc=0x{:08x} stub={} r0=0x{:08x} r1=0x{:08x} sp=0x{:08x} cpsr=0x{:02x} ie=0x{:02x} if=0x{:02x} im={}",
+        cycles,
+        pc,
+        in_stub as i32,
+        r[0],
+        r[1],
+        r[13],
+        cpsr_lo,
+        ie,
+        iff,
+        im
+    )
+}

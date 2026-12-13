@@ -15,11 +15,14 @@
 //! (tests/golden in the C++ repo: 11 PNGs, WAVs, trace logs).
 
 pub mod apu;
+pub mod audio;
 pub mod bus;
 pub mod cart;
 pub mod cpu;
 pub mod dma;
+pub mod machine;
 pub mod mmio;
 pub mod ppu;
 pub mod savestate;
 pub mod timers;
+pub mod trace;

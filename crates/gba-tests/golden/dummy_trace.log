@@ -1,0 +1,5 @@
+# gba-trace v1 rom=dummy.gba frames=10
+MEM W addr=0x2000000 size=4 val=0xdeadbeef pc=0x0
+MEM R addr=0x2000000 size=4 val=0xdeadbeef pc=0x0
+MEM W addr=0x2000004 size=4 val=0x12345678 pc=0x0
+MEM R addr=0x2000004 size=4 val=0x12345678 pc=0x0

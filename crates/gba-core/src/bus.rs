@@ -49,6 +49,7 @@
 //!   dereferences a null/empty buffer (UB).
 
 use crate::apu::Apu;
+use crate::dma::Dma;
 use crate::mmio::Mmio;
 use gta_log::gtrace;
 
@@ -195,6 +196,9 @@ pub struct Bus {
     rom: Vec<u8>,
     trace_fn: Option<Box<MemTraceFn>>,
     apu: Option<Apu>,
+    /// C++ `Bus` owns `Dma dma_`; Rust owns the Phase 5 stub so the
+    /// Machine loop's `bus.dma().triggerSpecial()` call shape stays identical.
+    dma: Dma,
     /// CARTCNT (Step 11): C++ `CartSave::cartCnt_` defaults to 1 = unlocked
     /// (no HW protect exists). Media protection lands in Phase 5.
     cart_cnt: u8,
@@ -221,6 +225,7 @@ impl Bus {
             rom: Vec::new(),
             trace_fn: None,
             apu: None,
+            dma: Dma::new(),
             cart_cnt: 1,
             halt_req: false,
             keys: 0,
@@ -325,6 +330,25 @@ impl Bus {
     pub fn apu(&self) -> Option<&Apu> {
         self.apu.as_ref()
     }
+
+    /// Mutable access to the attached APU (the Machine audio pump drives it;
+    /// C++ reaches the same single instance through the `apu_` pointer).
+    pub fn apu_mut(&mut self) -> Option<&mut Apu> {
+        self.apu.as_mut()
+    }
+
+    /// C++ `Bus::dma()` accessor.
+    pub fn dma(&self) -> &Dma {
+        &self.dma
+    }
+    pub fn dma_mut(&mut self) -> &mut Dma {
+        &mut self.dma
+    }
+
+    /// Phase 5 seam: C++ `Bus::stepTimers(c)` runs timers 0-3 on the master
+    /// clock (timer IRQs, the APU FIFO/overflow clocking). Timers land in
+    /// Phase 5; the seam keeps the Machine loop byte-shape identical.
+    pub fn step_timers(&mut self, _cycles: u32) {}
 
     /// Install a memory-trace callback (C++ `Bus::setMemTrace`). The C++
     /// signature is (addr, val, size, pc, isWrite); reads trace only when

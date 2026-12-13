@@ -96,6 +96,20 @@ PPU (1.117), APU (975), Bus (1.662) — zusammen ~9.900 Zeilen Zyklus-exakter Lo
   (bus_mmio.rs) erzwingt jetzt 1:1-Parität der 97 KTABLE-Entries gegen die
   wortgetreue C++-Kopie `data/mmio_table.inc`.
 
+- **Status 3.3 (2026-12-13):** Machine/Timing-Wiring abgeschlossen —
+  `machine.rs` (boot/runToCycle/runFrame/Heartbeat, 1:1-Port inkl. der
+  dokumentierten `r[15]`-Eigenheit und des booted-Guards), `trace.rs`
+  (TraceSink + Formatter), `audio.rs` (AudioRing), `cart.rs` (Header-Parser),
+  PPU/DMA/Timer als dokumentierte Phase-4/5-Seams in `bus.rs`
+  (`step_timers`/`dma`/`apu_mut`). **Gate erfüllt:** Trace-Vertrag
+  Instr+Cycle == C++-Goldens — `dummy.gba`, 10 Frames: exakt 2.808.960
+  Zyklen, MEM/MMIO-Trace byte-identisch (`golden/dummy_trace.log`),
+  Instr-Trace-Präfix (1.023 Zeilen) byte-identisch + Gesamtzahl
+  1.404.482 Instrs (`golden/dummy_instr_prefix.txt`). Format-Qualen 1:1
+  reproduziert: unpadding-hex, `r10..r15` drucken als `ra..rf` (std::hex
+  noch aktiv when `i` ausgegeben wird), `thumb=0` hardcodiert im
+  Instr-Callback. 63/63 Tests, clippy 0, fmt sauber.
+
 ### Phase 4 — PPU (Modi 0–5) + Bus/DMA (~1–2 Wochen)
 - `ppu.cpp` (1.117) inkl. der Golden-Deckung: Mode-3-Stride 384 B, Mode-4-Stride
   240 B, Mode-5 320 B; **OBJ-Tile-Wrap in der OBJ-Area** (der SpongeBob-Fix:
