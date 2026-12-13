@@ -104,12 +104,12 @@ const FS_ERASE_AA: i32 = 3;
 const FS_ERASE_AA1: i32 = 4;
 const FS_ERASE_CMD: i32 = 5;
 
-// EEPROM bitstream states (C++ `enum EepState`).
-const EE_IDLE: i32 = 0;
-const EE_CMD1: i32 = 1;
-const EE_ADDR: i32 = 2;
-const EE_DATA: i32 = 3;
-const EE_RD_TERM: i32 = 4;
+// EEPROM bitstream states (mGBA `enum SavedataCommand`, savedata.h:22-26).
+const EE_NULL: i32 = 0;
+const EE_PENDING: i32 = 1;
+const EE_WRITE: i32 = 2;
+const EE_READ_PENDING: i32 = 3;
+const EE_READ: i32 = 4;
 
 /// The cartridge backup engine (C++ `class CartSave`).
 #[derive(Debug, Clone)]
@@ -169,7 +169,7 @@ impl CartSave {
             erase_mode: false,
             bank_mode: false,
             eeprom: Vec::new(),
-            eep_state: EE_IDLE,
+            eep_state: EE_NULL,
             eep_cmd: 0,
             eep_addr: 0,
             eep_addr_got: 0,
@@ -194,7 +194,7 @@ impl CartSave {
         self.write_mode = false;
         self.erase_mode = false;
         self.bank_mode = false;
-        self.eep_state = EE_IDLE;
+        self.eep_state = EE_NULL;
         self.eep_ready = false;
         self.size = match m {
             CartMedia::Sram => {
@@ -224,7 +224,7 @@ impl CartSave {
             return;
         }
         self.detected = true;
-        if (0x0DFF_FF00..0x0E00_0000).contains(&addr) {
+        if (0x0D00_0000..0x0E00_0000).contains(&addr) {
             // DMA3 bitstream window: the chip is an EEPROM. 4K vs 8K cannot
             // be told apart from a window access (GBATEK: no autodection)
             // -> 4Kbit.
@@ -263,11 +263,15 @@ impl CartSave {
             }
             CartMedia::Eeprom4K => {
                 if self.eeprom.is_empty() {
+                    // C++ reference parity (cart_save.cpp:87): fresh EEPROM is
+                    // 0x00 (writes clear bits; no erase-to-0xFF modelling).
                     self.eeprom = vec![0x00; 512];
                 }
             }
             CartMedia::Eeprom8K => {
                 if self.eeprom.is_empty() {
+                    // C++ reference parity (cart_save.cpp:90): fresh EEPROM is
+                    // 0x00 (writes clear bits; no erase-to-0xFF modelling).
                     self.eeprom = vec![0x00; 8192];
                 }
             }
@@ -502,129 +506,150 @@ impl CartSave {
         }
     }
 
-    // --- EEPROM bitstream (DMA3 @ 0x0DFFFF00) --------------------------------
+    // --- EEPROM bitstream (mGBA-compatible writeSize protocol) ---------------
+    //
+    // mGBA `savedata.c:507` -- the GBA EEPROM is clocked by DMA3 transfers to
+    // the 0x0D000000 window. Each halfword = one bit (bit0). The
+    // `write_size` parameter carries the DMA remaining-count (mGBA
+    // `nextCount`, decremented AFTER each transfer -- dma.c:310+335):
+    //   * write_size > 65  -> address accumulation phase
+    //   * write_size == 1  -> terminator bit (program row / start read)
+    //   * otherwise        -> data bit (WRITE) / address bit (READ_PENDING)
+    // CPU accesses pass write_size = 1 (mGBA memory.c:995).
+    //
+    // State values match mGBA's `enum SavedataCommand`:
+    //   0 = NULL, 1 = PENDING, 2 = WRITE, 3 = READ_PENDING, 4 = READ.
+    //
+    // Divergence from C++ reference: the C++ uses a rigid fixed-framing
+    // decoder (EE_IDLE/CMD1/ADDR/DATA/RD_TERM) with a pre-built 68-bit
+    // response vector. This implementation follows mGBA's transfer-size-
+    // driven protocol with on-the-fly read generation -- required for games
+    // like Yoshi's Island that use DMA3 bursts with varying counts.
+    // Parity note: idle polls report ready (1), matching the C++ reference
+    // (cart_save.cpp eepromDmaRead `return 1`); no settle/busy timing is
+    // simulated on either side.
 
-    /// C++ `eepromDmaWrite`: one halfword = one bit (bit0).
-    pub fn eeprom_dma_write(&mut self, hw: u16) {
+    /// mGBA `GBASavedataWriteEEPROM`: one halfword = one bit (bit0).
+    /// `write_size` = remaining DMA count (or 1 for CPU writes).
+    pub fn eeprom_dma_write(&mut self, hw: u16, write_size: u32) {
         if self.media != CartMedia::Eeprom4K && self.media != CartMedia::Eeprom8K {
             return;
         }
-        self.eeprom_feed_bit(hw as u8 & 1);
+        let bit = (hw & 1) as u32;
+        match self.eep_state {
+            EE_NULL => {
+                // First bit: store as candidate command start.
+                self.eep_addr = bit;
+                self.eep_state = EE_PENDING;
+            }
+            EE_PENDING => {
+                // Second bit: combine into 2-bit command (MSB first).
+                let cmd = (self.eep_addr << 1) | bit;
+                if cmd == 2 {
+                    // "10" = write command
+                    self.eep_addr = 0; // writeAddress = 0
+                    self.eep_state = EE_WRITE;
+                } else if cmd == 3 {
+                    // "11" = read command
+                    self.eep_addr = 0; // readAddress = 0
+                    self.eep_state = EE_READ_PENDING;
+                } else {
+                    // Invalid command: reset to idle.
+                    self.eep_addr = 0;
+                    self.eep_state = EE_NULL;
+                }
+            }
+            EE_WRITE => {
+                if write_size > 65 {
+                    // Address accumulation (mGBA: writeAddress <<= 1; |= bit << 6).
+                    // After aw bits: eep_addr = row * 64 (pre-multiplied for
+                    // byte/bit extraction during the data phase).
+                    self.eep_addr = (self.eep_addr << 1) | (bit << 6);
+                } else if write_size == 1 {
+                    // Terminator bit: end the write sequence.
+                    self.eep_state = EE_NULL;
+                } else {
+                    // Data bit: program into the EEPROM array. GBATEK: writing
+                    // a bit clears it; a full 64-bit row write auto-erases the
+                    // old row (no separate erase step needed).
+                    let byte_idx = (self.eep_addr >> 3) as usize;
+                    let bit_pos = 7 - (self.eep_addr & 7) as usize;
+                    if byte_idx < self.eeprom.len() {
+                        let current = self.eeprom[byte_idx];
+                        let new_val = if bit == 1 {
+                            current | (1u8 << bit_pos)
+                        } else {
+                            current & !(1u8 << bit_pos)
+                        };
+                        self.eeprom[byte_idx] = new_val;
+                        self.dirty = true;
+                    }
+                    self.eep_addr = self.eep_addr.wrapping_add(1);
+                }
+            }
+            EE_READ_PENDING => {
+                if write_size > 1 {
+                    // Address accumulation (mGBA: readAddress <<= 1; |= 0x40 if bit).
+                    self.eep_addr = (self.eep_addr << 1) | (bit << 6);
+                } else {
+                    // Terminator: start read output (68 bits: 4 ignore + 64 data).
+                    self.eep_resp_pos = 68; // readBitsRemaining = 68
+                    self.eep_state = EE_READ;
+                }
+            }
+            EE_READ => {
+                // Writes during read output: ignored (mGBA does not handle
+                // this case; the game should not write while reading).
+            }
+            _ => {
+                self.eep_state = EE_NULL;
+            }
+        }
     }
 
-    /// C++ `eepromDmaRead`: one bit (bit0); ready/idle polls return 1.
-    /// Consumes the pending response bit (C++ mutates `eepRespPos_`/`eepReady_`).
+    /// mGBA `GBASavedataReadEEPROM`: one bit per call.
+    /// Returns the next data bit (MSB first) or 1 for idle/ready polls.
+    ///
+    /// Protocol (mGBA savedata.c:560): readBitsRemaining starts at 68.
+    /// First 4 reads (rbr >= 64) return 0 (ignore/start bits). Next 64
+    /// reads return data bits (MSB first). When rbr reaches 0, the command
+    /// resets to NULL (read complete).
+    ///
+    /// Parity with C++ reference (cart_save.cpp eepromDmaRead): idle polls
+    /// report ready (1). No settle/busy timing simulation.
     pub fn eeprom_dma_read(&mut self) -> u16 {
         if self.media != CartMedia::Eeprom4K && self.media != CartMedia::Eeprom8K {
             return 1;
         }
-        if self.eep_ready && self.eep_resp_pos < self.eep_resp.len() {
-            let b = self.eep_resp[self.eep_resp_pos];
-            self.eep_resp_pos += 1;
-            if self.eep_resp_pos == self.eep_resp.len() {
-                self.eep_ready = false;
-            }
-            return b as u16;
+        if self.eep_state != EE_READ {
+            return 1; // ready / idle (GBATEK poll: bit0 = 1)
         }
-        1 // ready / idle (GBATEK poll: bit0 = 1)
-    }
-
-    fn eeprom_feed_bit(&mut self, b: u8) {
-        let aw = if self.media == CartMedia::Eeprom4K {
-            6
-        } else {
-            10
-        };
-        match self.eep_state {
-            EE_IDLE => {
-                self.eep_cmd = b;
-                self.eep_state = EE_CMD1;
-            }
-            EE_CMD1 => {
-                self.eep_cmd = (self.eep_cmd << 1) | b;
-                if self.eep_cmd == 3 || self.eep_cmd == 2 {
-                    // "11" read / "10" write
-                    self.eep_addr = 0;
-                    self.eep_addr_got = 0;
-                    self.eep_state = EE_ADDR;
-                } else {
-                    self.eep_cmd = 0;
-                    self.eep_state = EE_IDLE; // invalid command: drop
+        // Decrement readBitsRemaining (stored in eep_resp_pos).
+        let mut rbr = self.eep_resp_pos as i32;
+        rbr -= 1;
+        self.eep_resp_pos = rbr as usize;
+        if rbr < 64 {
+            // Data bit: step = 63 - rbr (0..63), MSB first.
+            let step = 63 - rbr;
+            let byte_addr = ((self.eep_addr as u64 + step as u64) >> 3) as usize;
+            let bit_pos = 7 - (step & 7) as usize;
+            if byte_addr < self.eeprom.len() {
+                let data = self.eeprom[byte_addr];
+                let bit = (data >> bit_pos) & 1;
+                if rbr == 0 {
+                    self.eep_state = EE_NULL; // read complete
                 }
-            }
-            EE_ADDR => {
-                self.eep_addr = (self.eep_addr << 1) | b as u32;
-                self.eep_addr_got += 1;
-                if self.eep_addr_got == aw {
-                    let rows = if self.size != 0 { self.size / 8 } else { 0 };
-                    let row = if rows != 0 {
-                        self.eep_addr & (rows - 1)
-                    } else {
-                        0
-                    };
-                    if self.eep_cmd == 3 {
-                        // read request
-                        self.eeprom_build_response(row);
-                        self.eep_state = EE_RD_TERM;
-                    } else {
-                        // write request
-                        self.eep_data = 0;
-                        self.eep_data_got = 0;
-                        self.eep_state = EE_DATA;
-                    }
-                }
-            }
-            EE_DATA => {
-                if self.eep_data_got < 64 {
-                    self.eep_data = (self.eep_data << 1) | b as u64;
-                    self.eep_data_got += 1;
-                } else {
-                    // The bit after the 64th data bit is the trailing "0": it
-                    // ends the write and programs the row right away (GBATEK:
-                    // writing auto-erases the old 64 bits; this emulator
-                    // programs with no timing simulation).
-                    let rows = if self.size != 0 { self.size / 8 } else { 0 };
-                    let row = if rows != 0 {
-                        self.eep_addr & (rows - 1)
-                    } else {
-                        0
-                    };
-                    for i in 0..8usize {
-                        let idx = row as usize * 8 + i;
-                        if idx < self.eeprom.len() {
-                            self.eeprom[idx] = (self.eep_data >> (56 - 8 * i as u32)) as u8;
-                        }
-                    }
-                    self.dirty = true;
-                    self.eep_state = EE_IDLE;
-                }
-            }
-            EE_RD_TERM => {
-                self.eep_state = EE_IDLE; // trailing "0" consumed
-            }
-            _ => self.eep_state = EE_IDLE,
-        }
-    }
-
-    fn eeprom_build_response(&mut self, row: u32) {
-        self.eep_resp.clear();
-        self.eep_resp.reserve(68);
-        for _ in 0..4 {
-            self.eep_resp.push(0); // ignore bits
-        }
-        for k in 0..8u32 {
-            let idx = row as usize * 8 + k as usize;
-            let byte = if idx < self.eeprom.len() {
-                self.eeprom[idx]
+                return bit as u16;
             } else {
-                0
-            };
-            for j in (0..8).rev() {
-                self.eep_resp.push((byte >> j) & 1);
+                // Beyond EEPROM bounds: return 1 (erased / all-ones).
+                if rbr == 0 {
+                    self.eep_state = EE_NULL;
+                }
+                return 1;
             }
         }
-        self.eep_resp_pos = 0;
-        self.eep_ready = true;
+        // First 4 bits (rbr >= 64): return 0 (ignore/start bits).
+        0
     }
 
     // --- CARTCNT (0x040000F8): bit0 = SRAM write enable (default 1). --------
@@ -677,7 +702,7 @@ impl CartSave {
         self.write_mode = false;
         self.erase_mode = false;
         self.bank_mode = false;
-        self.eep_state = EE_IDLE;
+        self.eep_state = EE_NULL;
         self.eep_ready = false;
         match m {
             CartMedia::Sram => {

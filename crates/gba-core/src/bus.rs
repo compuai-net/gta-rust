@@ -142,7 +142,7 @@ fn is_cart_sram(a: u32) -> bool {
     (0x0E00_0000..0x0E01_0000).contains(&a)
 }
 fn is_cart_eep(a: u32) -> bool {
-    (0x0DFF_FF00..0x0E00_0000).contains(&a)
+    (0x0D00_0000..0x0E00_0000).contains(&a)
 }
 
 /// Fake GBA BIOS (Step 06 shim): vector table + GBATEK IRQ dispatch handler.
@@ -230,6 +230,10 @@ pub struct Bus {
     /// `CartSave cartSave_` incl. the CARTCNT register (default 1 = unlocked,
     /// no HW protect exists).
     cart: CartSave,
+    /// DMA3 EEPROM write-size context (mGBA `nextCount`): set by
+    /// `dma_run_channel` to the remaining transfer count before each
+    /// write to the EEPROM window; 0 = CPU context (write_size = 1).
+    dma_eeprom_write_size: u32,
     halt_req: bool,
     keys: u16,
     /// Optional real GBA BIOS image (16 KB) served at 0x00000000. Unset ->
@@ -268,6 +272,7 @@ impl Bus {
             ppu_flags: 0,
             ppu_line: 0,
             cart: CartSave::new(),
+            dma_eeprom_write_size: 0,
             halt_req: false,
             keys: 0,
             bios: [0u8; 0x4000],
@@ -786,7 +791,11 @@ impl Bus {
         let mut dst = self.dma.ch[c].dad;
         let dad0 = self.dma.ch[c].dad;
 
-        for _ in 0..n {
+        for i in 0..n {
+            // mGBA dma.c:310 — pass remaining count as writeSize for EEPROM.
+            if !w32 {
+                self.dma_eeprom_write_size = n - i;
+            }
             let unit = if w32 {
                 self.read32(src, 0, false)
             } else {
@@ -797,6 +806,7 @@ impl Bus {
             } else {
                 self.write16(dst, unit as u16, 0);
             }
+            self.dma_eeprom_write_size = 0;
             if sc == 0 {
                 src = src.wrapping_add(step);
             } else if sc == 1 {
@@ -1097,9 +1107,11 @@ impl Bus {
             self.cart.write32(a, v);
         } else if is_cart_eep(a) {
             self.cart.sniff(a);
-            // C++: eepromDmaWrite(low half) then eepromDmaWrite(high half).
-            self.cart.eeprom_dma_write(v as u16);
-            self.cart.eeprom_dma_write((v >> 16) as u16);
+            // 32-bit write to EEPROM window: two halfword writes, each
+            // with write_size=1 (mGBA 32-bit DMA uses generic store32).
+            let ws = if self.dma_eeprom_write_size > 0 { self.dma_eeprom_write_size } else { 1 };
+            self.cart.eeprom_dma_write(v as u16, ws);
+            self.cart.eeprom_dma_write((v >> 16) as u16, ws);
         }
         // ROM writes: ignored.
         self.trace_emit(a, v, 4, pc, true);
@@ -1133,7 +1145,8 @@ impl Bus {
             self.cart.write16(a, v);
         } else if is_cart_eep(a) {
             self.cart.sniff(a);
-            self.cart.eeprom_dma_write(v);
+            let ws = if self.dma_eeprom_write_size > 0 { self.dma_eeprom_write_size } else { 1 };
+            self.cart.eeprom_dma_write(v, ws);
         }
         // ROM writes: ignored.
         self.trace_emit(a, u32::from(v), 2, pc, true);
@@ -1172,7 +1185,8 @@ impl Bus {
             self.cart.write8(a, v);
         } else if is_cart_eep(a) {
             self.cart.sniff(a);
-            self.cart.eeprom_dma_write(u16::from(v));
+            let ws = if self.dma_eeprom_write_size > 0 { self.dma_eeprom_write_size } else { 1 };
+            self.cart.eeprom_dma_write(u16::from(v), ws);
         }
         // ROM writes: ignored.
         self.trace_emit(a, u32::from(v), 1, pc, true);

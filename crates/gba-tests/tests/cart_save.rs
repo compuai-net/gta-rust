@@ -75,9 +75,13 @@ fn eep_read_response(cs: &mut CartSave, ck: &mut Checks) -> u64 {
     d
 }
 
+/// Push a bitstream as a DMA3 burst: each bit gets write_size = remaining
+/// count (mGBA dma.c:310 semantics).  The last bit gets write_size = 1
+/// (the terminator that programs the row / starts the read).
 fn eep_push_stream(cs: &mut CartSave, s: &[u16]) {
-    for &hw in s {
-        cs.eeprom_dma_write(hw);
+    let n = s.len() as u32;
+    for (i, &hw) in s.iter().enumerate() {
+        cs.eeprom_dma_write(hw, n - i as u32);
     }
 }
 
@@ -348,8 +352,8 @@ fn test_eeprom(ck: &mut Checks) {
     let w = eep_read_response(&mut cs, ck);
     ck.check(w == 0, "EEPROM write overwrites (auto-erase)");
     // invalid command bits are dropped, stream recovers
-    cs.eeprom_dma_write(0);
-    cs.eeprom_dma_write(1); // "01" = invalid
+    cs.eeprom_dma_write(0, 1); // CPU-style write (write_size=1)
+    cs.eeprom_dma_write(1, 1); // "01" = invalid
     eep_push_stream(&mut cs, &eep_write_stream(6, 7, 0x1122_3344_5566_7788));
     eep_push_stream(&mut cs, &eep_read_stream(6, 7));
     let w = eep_read_response(&mut cs, ck);
@@ -531,4 +535,93 @@ fn cart_save_media_parity() {
     if let Err(p) = h.join() {
         std::panic::resume_unwind(p);
     }
+}
+
+// --- EEPROM savestate round-trip (mGBA writeSize protocol) -------------------
+//
+// The mGBA-compatible EEPROM state machine keeps its progress in three fields
+// that the savestate must preserve: `eep_state` (command), `eep_addr`
+// (writeAddress / readAddress) and `eep_resp_pos` (readBitsRemaining), plus the
+// partially-programmed `eeprom` array. These tests save a cart MID-transaction,
+// load it into a fresh CartSave, finish the transaction and verify the data --
+// proving the full savestate stack (Machine -> Bus -> CartSave -> EEPROM) loses
+// nothing across a save/load.
+
+/// Mid-WRITE: split a 73-bit write burst across a save/load boundary (32 data
+/// bits before, 32 after + terminator). The resumed write must complete the row
+/// and read back the exact pattern.
+#[test]
+fn cart_eeprom_savestate_midwrite_resume() {
+    use gba_core::savestate::{Reader, Writer};
+    let pat: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    let full = eep_write_stream(6, 3, pat); // 2 cmd + 6 addr + 64 data + 1 term = 73
+    let n = full.len() as u32;
+    assert_eq!(n, 73, "write burst length");
+
+    let mut cs = CartSave::new();
+    cs.force_media(CartMedia::Eeprom4K, 0);
+    // First 40 bits (cmd + addr + 32 data) as a DMA3 burst, write_size = remaining.
+    for i in 0..40u32 {
+        cs.eeprom_dma_write(full[i as usize], n - i);
+    }
+    // Save mid-write.
+    let mut w = Writer::new();
+    cs.save_state(&mut w);
+    let blob = w.buf;
+    // Load into a fresh cart.
+    let mut cs2 = CartSave::new();
+    let mut r = Reader::new(&blob);
+    assert!(cs2.load_state(&mut r), "load_state must succeed");
+    assert!(r.ok(), "reader must be ok: {}", r.err());
+    // Resume: remaining 32 data bits + terminator.
+    for i in 40..n {
+        cs2.eeprom_dma_write(full[i as usize], n - i);
+    }
+    // Read row 3 back as a DMA3 burst.
+    let rs = eep_read_stream(6, 3);
+    let rn = rs.len() as u32;
+    for (i, &hw) in rs.iter().enumerate() {
+        cs2.eeprom_dma_write(hw, rn - i as u32);
+    }
+    let mut ck = Checks::new();
+    let got = eep_read_response(&mut cs2, &mut ck);
+    assert_eq!(ck.fails, 0, "read ignore-bits must be 0");
+    assert_eq!(got, pat, "mid-write savestate resume must complete the row");
+}
+
+/// Mid-READ: start a 68-bit read response, consume 10 bits (4 ignore + 6 data),
+/// save/load, then consume the remaining 58 bits. The reassembled 64 data bits
+/// must equal the stored pattern -- proving readBitsRemaining (eep_resp_pos),
+/// readAddress (eep_addr) and the data array all survive the round-trip.
+#[test]
+fn cart_eeprom_savestate_midread_resume() {
+    use gba_core::savestate::{Reader, Writer};
+    let pat: u64 = 0x0123_4567_89AB_CDEF;
+    let mut cs = CartSave::new();
+    cs.force_media(CartMedia::Eeprom4K, 0);
+    eep_push_stream(&mut cs, &eep_write_stream(6, 5, pat)); // write row 5
+    eep_push_stream(&mut cs, &eep_read_stream(6, 5)); // start read of row 5
+
+    // Consume 10 response bits (4 ignore + 6 data).
+    let mut collected = 0u64;
+    for i in 0..10 {
+        let b = cs.eeprom_dma_read() & 1;
+        if i >= 4 {
+            collected = (collected << 1) | u64::from(b);
+        }
+    }
+    // Save mid-read.
+    let mut w = Writer::new();
+    cs.save_state(&mut w);
+    let blob = w.buf;
+    let mut cs2 = CartSave::new();
+    let mut r = Reader::new(&blob);
+    assert!(cs2.load_state(&mut r), "load_state must succeed");
+    assert!(r.ok(), "reader must be ok: {}", r.err());
+    // Resume: consume the remaining 58 response bits (all data).
+    for _ in 0..58 {
+        let b = cs2.eeprom_dma_read() & 1;
+        collected = (collected << 1) | u64::from(b);
+    }
+    assert_eq!(collected, pat, "mid-read savestate resume must reassemble the pattern");
 }
