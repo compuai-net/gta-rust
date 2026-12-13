@@ -11,7 +11,7 @@ Der ROM ruft **genau** diese SWIs auf (Scan: 21 Services, 55 Call-Sites):
 
 | SWI | Dienst | ROM-Call-Sites | gta-rust (nativ) | Status |
 |-----|--------|---------------|------------------|--------|
-| 0x06 | Div | 3 | `cpu.rs svc_div` | ✅ **implementiert + CPU-Test** (`swi_div_cpu.rs`, 21 Cases) |
+| 0x06 | Div | 3 | `cpu.rs svc_div` | ✅ **implementiert + 2 Gates**: `swi_div_cpu.rs` (21 Cases) + `swi_rom_vectors.rs` (**346 ROM-Vektoren**, siehe §5) |
 | 0x07 | DivArm | 1 | — | ❌ offen |
 | 0x08 | Sqrt | 1 | — | ❌ offen |
 | 0x09 | ArcTan | 1 | — | ❌ offen |
@@ -43,9 +43,11 @@ Kein SWI ≥ 0x2B (Tabelle endet bei 0x2A). Der ROM-Menu-Text „Arc" = ArcTan(2
    test-Menü-Ausgabe braucht Interaktion/andere Frames.
 2. **Div-Parität**: ROM-Ergebnisse für positive Divisionen = echtes BIOS =
    our `svc_div`. Negative Division: BIOS/Emulator truncieren gegen Null
-   (`(100,-7) → q=-14, r=+2`); das ROM „erwartet" in 5 Cases Floor-Semantik
-   (`q=-15, r=+2`) → **ROM-Erwartung weicht vom echten BIOS ab** (dokumentiert
-   in `swi_div_cpu.rs`).
+   (`(100,-7) → q=-14, r=+2`). Die anfänglich falschen Floor-Erwartungen
+   (`q=-15`) standen in unserer eigenen `divcheck.gba`-Tabelle und wurden
+   korrigiert — die SWITESTS-ROM selbst erwartet **Trunkierung** (bewiesen
+   durch den Runtime-Capture, §5: 349/349 gemessene Paare = Trunkierung,
+   0 Abweichungen).
 3. **Div-by-0**: echtes BIOS hängt; unser Shim lässt Register unverändert
    (dokumentierter Verzicht).
 
@@ -78,3 +80,32 @@ BIOS als Gegenprobe.
 - Generator: `tools/gen_swi_suite.py` (generiert `divcheck.gba`: ARM-Stub +
   Result-Screen) — Vorlage für künftige SWI-Suite-ROMs.
 - Volle Suite: **90/90 grün** (`cargo test --release --workspace`).
+
+## 5. Runtime-Extraktion: die ROM-Tests als Prozessor-Tests (neu)
+
+Die SWITESTS-ROM verifiziert Div **nicht** gegen eingebettete Erwartungs-
+tabellen, sondern gegen ihre eigene Software-Referenz-Division (`bl #0x250`).
+Die Testvektoren wurden deshalb **zur Laufzeit** extrahiert:
+
+- **Probe**: `gba-core/examples/romvec_capture.rs` — bootet die ROM, hängt
+  einen Instruction-Trace-Hook an den gemeinsamen Div-Runner (0x08001428):
+  Hook @ `0x080014a0` (post-`ldm`) liefert die Inputs `a, b`; Hook @
+  `0x080014b4` (post-`svc`) das gemessene `q, r`.
+- **Tool**: `tools/extract_rom_vectors.py` — parst den Capture, dedupliziert,
+  emittiert Rust-Tabelle + JSON. Reproduzierbar: `cargo build --example
+  romvec_capture` → `romvec_capture switests.gba 900 > capture.txt` → Tool.
+- **Ergebnis**: **346 eindeutige (a, b)-Vektoren** aus dem ROM-Kreuzprodukt
+  (19 Dividenden × 20 Divisoren, vom ROM-Loop selektiv übersprungen:
+  346 von ≤380 Paaren). Dividenden: {0, ±1, ±2, ±7, ±10, ±100, 0xFFFF,
+  0x10000, 0x12345, -0x12345, 0x40000000, 0x7FFFFFFF, i32::MIN,
+  -0x7FFFFFFF}; Divisoren: dieselbe Menge **plus** {0, 0x3039 (12345 dez)}.
+  Enthalten sind außerdem der Overflow-Subtest (i32::MIN / -1 →
+  0x80000000-Wrap) und der Zero-Subtest (b = 0 → Register unverändert).
+- **Gate**: `gba-tests/tests/swi_rom_vectors.rs` — füttert jeden Vektor
+  direkt in `Cpu::svc_div()`; Erwartungswerte **unabhängig** aus Rust-nativer
+  i32-Arithmetik (Trunkierung gegen Null, Rest vom Dividenden-Vorzeichen;
+  b=0 → Register unverändert; MIN/-1 → 0x80000000-Wrap). Nicht zirkulär.
+- **Mutationsschutz verifiziert**: q/r in `svc_div` vertauscht → **319/346
+  Vektoren schlagen fehl**; restauriert → 2/2 grün.
+- completeness-Guard pinnt die Sonderfälle (MIN/-1, 0/0, -1/0, MAX32/-1,
+  0x12345/0x12345) gegen versehentliches Trimmen der Tabelle.
