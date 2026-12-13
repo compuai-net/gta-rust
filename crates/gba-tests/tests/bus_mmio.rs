@@ -241,15 +241,19 @@ fn bios_shim_region() {
         0xEA000047,
         "IRQ dispatch vector"
     );
+    // Handler block at 0x140 + literal pool at 0x160 (addresses per the
+    // generated bios_shim.inc; the vector at 0x18 branches to 0x140). An
+    // earlier version of this test pinned the block at 0x100/0x120 -- it
+    // encoded the very transcription bug it should have caught.
     assert_eq!(
-        bus.read32(0x00000100, PC, false),
+        bus.read32(0x00000140, PC, false),
         0xE92D500F,
         "IRQ handler prologue"
     );
     assert_eq!(
-        bus.read32(0x00000120, PC, false),
+        bus.read32(0x00000160, PC, false),
         0x03007FFC,
-        "IRQ stack pointer"
+        "literal pool: handler-ptr address"
     );
     assert_eq!(
         bus.read32(0x00000200, PC, false),
@@ -552,5 +556,46 @@ fn cpp_table_parity() {
         assert_eq!(*c_acc, r.access, "entry {i}: access parity");
         assert_eq!(c_name.as_str(), r.name, "entry {i}: name parity");
         assert_eq!(*c_reset, r.reset, "entry {i}: reset parity");
+    }
+}
+
+// ------------------------------------------------------ BIOS shim parity
+/// The BIOS-less shim (1:1 port of the generated bios_shim.inc) must sit at
+/// the EXACT addresses the IRQ vector branches to: 0x18/0x1C -> 0x140
+/// handler block, literal pool at 0x160. An earlier port transcription sat
+/// the handler block 16 words low (0x100/0x120): the IRQ vector branched to
+/// 0x140 and executed zeros, drifting the CPU into reserved memory (the
+/// timerscroll/dma3stream black-screen bug). Values below are the generated
+/// .inc words, verified programmatically against the C++ file.
+#[test]
+fn bios_shim_words_parity() {
+    let mut bus = Bus::new();
+    let expect: &[(u32, u32)] = &[
+        (0x000, 0xE1B0_F00E), // movs pc, lr   (Reset)
+        (0x004, 0xEAFF_FFFE), // b .           (UND)
+        (0x008, 0xE1B0_F00E), // movs pc, lr   (SWI)
+        (0x00C, 0xEAFF_FFFE), // b .           (PAbort)
+        (0x010, 0xEAFF_FFFE), // b .           (DAbort)
+        (0x014, 0xEAFF_FFFE), // b .           (reserved)
+        (0x018, 0xEA00_0048), // b 0x140       (IRQ)
+        (0x01C, 0xEA00_0047), // b 0x140       (FIQ)
+        (0x140, 0xE92D_500F), // stmfd r13!, {r0-r3,r12,lr}
+        (0x144, 0xE59F_0014), // ldr r0, [pc, #0x14]
+        (0x148, 0xE28F_E000), // add r14, r15, #0
+        (0x14C, 0xE590_F000), // ldr r15, [r0]
+        (0x150, 0xE8BD_500F), // ldmfd r13!, {r0-r3,r12,lr}
+        (0x154, 0xE25E_F004), // subs r15, r14, #4
+        (0x160, 0x0300_7FFC), // literal: handler-ptr address
+        // Regression guards: the mis-transcribed block must stay EMPTY.
+        (0x100, 0x0000_0000),
+        (0x120, 0x0000_0000),
+        (0x174, 0x0000_0000),
+    ];
+    for &(addr, want) in expect {
+        assert_eq!(
+            bus.read32(addr, PC, false),
+            want,
+            "BIOS shim word at {addr:#05x} must be {want:#010x}"
+        );
     }
 }

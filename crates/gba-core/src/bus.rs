@@ -25,14 +25,18 @@
 //! | 0x0E000000..0x0E010000   | cart SRAM/Flash window (Step 11)|
 //! | anything else            | open bus -> 0 (OPEN_BUS = 0)    |
 //!
-//! # Device seams (Phase 5)
+//! # Device routing (Phase 4: timers + DMA + PPU hooks LIVE)
 //!
-//! The timer window (0x04000100..0x110), the DMA window (0x040000B0..0xE0,
-//! busy bit!), the PPU DISPSTAT/VCOUNT hooks and the cart-media engine are
-//! NOT live yet. Those addresses answer from the MMIO registry (stale by
-//! design -- see the Step 10c lesson: do NOT poll DMA busy bits against a
-//! build without the DMA module). With those devices detached the C++ Bus
-//! behaves identically (its `ppu_` hook is nullable the same way).
+//! The timer window (0x04000100..0x110) is owned by the [`Timers`] block
+//! (live counters; reads/writes bypass the registry, C++ parity). The DMA
+//! window (0x040000B0..0xE0) serves the LIVE channel state on reads -- the
+//! busy-bit poll loops depend on it (Step 10c lesson) -- and fires the
+//! channel decode on writes (the registry ALSO stores the bytes, C++ parity).
+//! Every access runs `dma_drain` first (C++ `dma_.drain(a)` at the top of all
+//! six accessors). The PPU DISPSTAT/VCOUNT hooks read the end-of-step sync
+//! snapshot (see [`Bus::set_ppu_sync`] + the ppu.rs module docs); the C++
+//! reads the PPU live through the same pointer. The cart-media engine is the
+//! remaining Phase 5 seam.
 //!
 //! The sound window (0x04000060..0x040000AF) IS routed to the ported APU
 //! when one is attached ([`Bus::attach_apu`]), exactly like the C++ `apu_`
@@ -49,8 +53,9 @@
 //!   dereferences a null/empty buffer (UB).
 
 use crate::apu::Apu;
-use crate::dma::Dma;
+use crate::dma::{Dma, DMA_BASE, DMA_SPAN};
 use crate::mmio::Mmio;
+use crate::timers::Timers;
 use gta_log::gtrace;
 
 /// Memory bus interface used by the CPU interpreter (C++ `Bus` public API).
@@ -142,13 +147,18 @@ const fn bios_shim() -> [u32; 128] {
     t[5] = 0xEAFFFFFE;
     t[6] = 0xEA000048;
     t[7] = 0xEA000047;
-    t[64] = 0xE92D500F;
-    t[65] = 0xE59F0014;
-    t[66] = 0xE28FE000;
-    t[67] = 0xE590F000;
-    t[68] = 0xE8BD500F;
-    t[69] = 0xE25EF004;
-    t[72] = 0x03007FFC;
+    // 0x140: IRQ handler (stmfd/ldr/add/ldr/ldmfd/subs); 0x160: the
+    // 0x03007FFC literal-pool word. Indices verified against the generated
+    // bios_shim.inc programmatically (an earlier port transcription sat the
+    // block 16 words low at 0x100/0x120 -- the IRQ vector branched to 0x140
+    // and executed zeros).
+    t[80] = 0xE92D500F;
+    t[81] = 0xE59F0014;
+    t[82] = 0xE28FE000;
+    t[83] = 0xE590F000;
+    t[84] = 0xE8BD500F;
+    t[85] = 0xE25EF004;
+    t[88] = 0x03007FFC;
     t
 }
 const BIOS_SHIM: [u32; 128] = bios_shim();
@@ -196,9 +206,16 @@ pub struct Bus {
     rom: Vec<u8>,
     trace_fn: Option<Box<MemTraceFn>>,
     apu: Option<Apu>,
-    /// C++ `Bus` owns `Dma dma_`; Rust owns the Phase 5 stub so the
-    /// Machine loop's `bus.dma().triggerSpecial()` call shape stays identical.
+    /// DMA channels (C++ `Bus` owns `Dma dma_`; data-only in Rust -- the
+    /// execution logic lives in the Bus methods, see dma.rs module docs).
     dma: Dma,
+    /// Timer block (C++ `Bus` owns `Timers timers_` with a `Bus*` backref;
+    /// the Rust tick loop lives in `Bus::step_timers` for the same reason).
+    timers: Timers,
+    /// PPU DISPSTAT-flag / VCOUNT snapshot (Rust-structure divergence --
+    /// ppu.rs module docs; refreshed at the end of every `Ppu::step`).
+    ppu_flags: u16,
+    ppu_line: i32,
     /// CARTCNT (Step 11): C++ `CartSave::cartCnt_` defaults to 1 = unlocked
     /// (no HW protect exists). Media protection lands in Phase 5.
     cart_cnt: u8,
@@ -226,6 +243,9 @@ impl Bus {
             trace_fn: None,
             apu: None,
             dma: Dma::new(),
+            timers: Timers::new(),
+            ppu_flags: 0,
+            ppu_line: 0,
             cart_cnt: 1,
             halt_req: false,
             keys: 0,
@@ -345,10 +365,97 @@ impl Bus {
         &mut self.dma
     }
 
-    /// Phase 5 seam: C++ `Bus::stepTimers(c)` runs timers 0-3 on the master
-    /// clock (timer IRQs, the APU FIFO/overflow clocking). Timers land in
-    /// Phase 5; the seam keeps the Machine loop byte-shape identical.
-    pub fn step_timers(&mut self, _cycles: u32) {}
+    /// MMIO registry bytes (C++ `Bus::io()` -- the PPU's raw io16 source).
+    pub fn io_bytes(&self) -> &[u8] {
+        self.mmio.storage()
+    }
+    /// Palette RAM words (C++ `Bus::palette()`).
+    pub fn palette_words(&self) -> &[u16] {
+        &self.palette
+    }
+    /// VRAM bytes (C++ `Bus::vram()`).
+    pub fn vram_bytes(&self) -> &[u8] {
+        &self.vram
+    }
+    /// OAM bytes (C++ `Bus::oam()`).
+    pub fn oam_bytes(&self) -> &[u8] {
+        &self.oam
+    }
+
+    /// Rust-structure divergence (ppu.rs module docs): the C++ Bus reads the
+    /// PPU live (`dispstatFlags()`/`line()`); this snapshot is refreshed at
+    /// the end of every `Ppu::step` and serves the DISPSTAT/VCOUNT read
+    /// paths. Observationally identical for every CPU read (PPU state only
+    /// changes inside `step`, which runs between CPU steps).
+    pub fn set_ppu_sync(&mut self, flags: u16, line: i32) {
+        self.ppu_flags = flags;
+        self.ppu_line = line;
+    }
+
+    /// Timer block accessor (C++ `Bus::timers()`; diagnostics: `ovf_total`).
+    pub fn timers(&self) -> &Timers {
+        &self.timers
+    }
+
+    /// C++ `Bus::stepTimers(c)` -> `Timers::step(c)`: advance timers 0-3 by
+    /// `cycles` master-clock cycles; raise IRQs and clock the APU sound
+    /// FIFOs (the tick loop lives here because it needs the bus backref --
+    /// the C++ `Timers` holds the same pointer).
+    pub fn step_timers(&mut self, cycles: u32) {
+        if cycles == 0 {
+            return;
+        }
+        let cycles = u64::from(cycles);
+        for i in 0..4usize {
+            self.timers.t[i].overflows = 0;
+            if self.timers.t[i].ctrl & 0x80 == 0 {
+                self.timers.t[i].acc = 0;
+                continue; // disabled
+            }
+            let ticks: u64;
+            if i > 0 && (self.timers.t[i].ctrl & 0x04) != 0 {
+                // GBATEK bit 2 = Count-up Timing: one tick per overflow of
+                // the previous timer (already processed in this same step,
+                // loop 0..3). NB: the mask is 0x04 (bit 2), NOT 0x02 -- bit
+                // 1 is the prescaler LSB, and testing it made prescaler
+                // codes 2/3 look "cascaded" (the C++ lesson comment).
+                ticks = self.timers.t[i - 1].overflows;
+                self.timers.t[i].acc = 0;
+            } else {
+                // C++'s `div == 0` guard is dead code (kDiv has no zero).
+                let div = u64::from(Timers::divider(self.timers.t[i].ctrl));
+                self.timers.t[i].acc += cycles;
+                ticks = self.timers.t[i].acc / div;
+                self.timers.t[i].acc -= ticks * div;
+            }
+            let mut n = ticks;
+            while n > 0 {
+                n -= 1; // C++ `while (ticks--)`
+                self.timers.t[i].counter = self.timers.t[i].counter.wrapping_add(1);
+                if self.timers.t[i].counter == 0 {
+                    // 0xFFFF wrapped
+                    self.timers.t[i].counter = self.timers.t[i].reload;
+                    self.timers.t[i].overflows += 1;
+                    self.timers.ovf_total[i] += 1;
+                    // Step 10: the DMA-sound FIFOs replay one 8-bit sample
+                    // per overflow of their selected timer (SOUNDCNT_H bit
+                    // 10/14) -- regardless of the Timer IRQ-enable bit.
+                    if let Some(apu) = self.apu.as_mut() {
+                        apu.on_timer_overflow(i as i32);
+                    }
+                    // GBATEK TMxH bit 6 = Timer IRQ Enable. Bit 2 is the
+                    // count-up/cascade flag -- testing bit 2 here (the old
+                    // C++ code) missed "IRQ on without cascade" and fired
+                    // spurious IRQs for "cascade without IRQ". IF flags per
+                    // GBATEK: Timer0..3 are bits 3..6 (bit 2 is the
+                    // V-Counter match flag).
+                    if self.timers.t[i].ctrl & 0x40 != 0 {
+                        self.raise_irq(1u16 << (3 + i));
+                    }
+                }
+            }
+        }
+    }
 
     /// Install a memory-trace callback (C++ `Bus::setMemTrace`). The C++
     /// signature is (addr, val, size, pc, isWrite); reads trace only when
@@ -369,58 +476,361 @@ impl Bus {
         }
     }
 
-    /// IO-window read dispatch (C++ read32/16/8 IO branches, unified).
-    fn io_read(&self, a: u32, size: u8) -> u32 {
-        // CARTCNT (Step 11): faithful register stub.
-        if a == 0x0400_00F8 {
-            return u32::from(self.cart_cnt);
+    /// IO-window read dispatch, 32-bit (C++ Bus::read32 IS_IO branch).
+    /// NOTE: unlike read16/read8 this path does NOT merge live PPU flags --
+    /// the C++ word read answers DISPSTAT/VCOUNT from the registry (quirk
+    /// kept 1:1). Branch order mirrors the C++ if-chain exactly.
+    fn io_read32(&self, a: u32) -> u32 {
+        // Timer window (Step 06): owned by the Timers block (live counters;
+        // the MMIO registry is bypassed for this window).
+        if (0x0400_0100..0x0400_0110).contains(&a) {
+            return self.timers.on_read(a, 4);
         }
         // Sound window (Step 10): routed to the attached APU (C++ apu_ hook).
         if let Some(apu) = &self.apu {
             if (0x0400_0060..0x0400_00B0).contains(&a) {
-                return apu.on_read(a, size);
+                return apu.on_read(a, 4);
             }
         }
-        // PPU DISPSTAT/VCOUNT (Step 06), timer live counters (Step 06) and
-        // the DMA busy bit (Step 10c) are Phase 5 seams: with those devices
-        // detached the C++ Bus answers from the registry too. The registry
-        // window is 1K; 0x400..0x640 reads 0 like the C++ OPEN_BUS
-        // fall-through (Mmio::read returns false -> v stays OPEN_BUS = 0).
-        self.mmio.read(a, size).unwrap_or(0)
+        // DMA window (Step 10c): LIVE DMA regs (busy bit) -- the registry
+        // copy is stale by design; poll loops need this path.
+        if (0x0400_00B0..0x0400_00E0).contains(&a) {
+            return self.dma_on_read(a, 4);
+        }
+        // CARTCNT (Step 11): faithful register.
+        if a == 0x0400_00F8 {
+            return u32::from(self.cart_cnt);
+        }
+        self.mmio.read(a, 4).unwrap_or(0)
     }
 
-    /// IO-window write dispatch (C++ write32/16/8 IO branches, unified).
+    /// IO-window read dispatch, 16-bit (C++ Bus::read16 IS_IO branch):
+    /// live PPU state for DISPSTAT (flags) and VCOUNT (line) via the sync
+    /// snapshot, then timers/apu/dma/cartcnt/registry.
+    fn io_read16(&self, a: u32) -> u16 {
+        if a == 0x0400_0004 {
+            let t = self.mmio.read(a, 2).unwrap_or(0);
+            return ((t & 0xFFF8) | u32::from(self.ppu_flags)) as u16;
+        }
+        if a == 0x0400_0006 {
+            return self.ppu_line as u16;
+        }
+        if (0x0400_0100..0x0400_0110).contains(&a) {
+            return self.timers.on_read(a, 2) as u16;
+        }
+        if let Some(apu) = &self.apu {
+            if (0x0400_0060..0x0400_00B0).contains(&a) {
+                return apu.on_read(a, 2) as u16;
+            }
+        }
+        if (0x0400_00B0..0x0400_00E0).contains(&a) {
+            return self.dma_on_read(a, 2) as u16;
+        }
+        if a == 0x0400_00F8 {
+            return u32::from(self.cart_cnt) as u16;
+        }
+        self.mmio.read(a, 2).unwrap_or(0) as u16
+    }
+
+    /// IO-window read dispatch, 8-bit (C++ Bus::read8 IS_IO branch).
+    fn io_read8(&self, a: u32) -> u8 {
+        if a == 0x0400_0004 {
+            let t = self.mmio.read(a, 1).unwrap_or(0);
+            return ((t & 0xF8) | u32::from(self.ppu_flags)) as u8;
+        }
+        if a == 0x0400_0006 {
+            return (self.ppu_line & 0xFF) as u8;
+        }
+        if (0x0400_0100..0x0400_0110).contains(&a) {
+            return self.timers.on_read(a, 1) as u8;
+        }
+        if let Some(apu) = &self.apu {
+            if (0x0400_0060..0x0400_00B0).contains(&a) {
+                return apu.on_read(a, 1) as u8;
+            }
+        }
+        if (0x0400_00B0..0x0400_00E0).contains(&a) {
+            return self.dma_on_read(a, 1) as u8;
+        }
+        if a == 0x0400_00F8 {
+            return self.cart_cnt;
+        }
+        self.mmio.read(a, 1).unwrap_or(0) as u8
+    }
+
+    /// IO-window write dispatch (C++ write32/16/8 IS_IO branches):
+    /// timer -> apu -> cartcnt -> registry chain, then the HALTCNT latch,
+    /// then the DMA window (registry store happened in the chain; the live
+    /// channel decode fires here). Branch order + size handling mirror the
+    /// C++ if-chains exactly (including the write32/write8 quirk that
+    /// stores DISPSTAT flag bits raw while write16 masks them off).
     fn io_write(&mut self, a: u32, val: u32, size: u8) {
-        // HALTCNT latch (Step 06): bit0=0 requests halt. C++ checks this
-        // for every IO write width, after the device/registry write; the
-        // latch is independent state, so checking first is observable-
-        // equivalent.
+        if (0x0400_0100..0x0400_0110).contains(&a) {
+            // Step 06: live Timers block; NOT stored in the registry.
+            self.timers.on_write(a, val, size);
+        } else {
+            // C++ if-chain uses early returns (timer -> apu -> cartcnt ->
+            // registry). A plain Rust else-if chain would swallow the
+            // registry fallback whenever an APU is attached but the address
+            // lies OUTSIDE the sound window, so routing is tracked here.
+            let mut routed = false;
+            if let Some(apu) = self.apu.as_mut() {
+                if (0x0400_0060..0x0400_00B0).contains(&a) {
+                    apu.on_write(a, val, size);
+                    routed = true;
+                }
+            }
+            if !routed && a == 0x0400_00F8 {
+                self.cart_cnt = val as u8; // Step 11: CARTCNT
+                routed = true;
+            }
+            if !routed {
+                match size {
+                    // DISPSTAT flag bits 0-2 are RO (PPU-owned); software may
+                    // only write enables/LYC (bits 3-15). VCOUNT is RO.
+                    // (write16 only -- the C++ write32/write8 paths store the
+                    // raw value, quirk kept.)
+                    2 if a == 0x0400_0004 => {
+                        self.mmio.write(a, 2, val & 0xFFF8);
+                    }
+                    2 if a == 0x0400_0006 => {} // RO
+                    _ => {
+                        self.mmio.write(a, size, val);
+                    }
+                }
+            }
+        }
+        // HALTCNT bit0=0 -> halt (checked for every IO write, after the
+        // device/registry chain -- C++ parity).
         if a == 0x0400_0301 && (val & 1) == 0 {
             self.request_halt();
         }
-        // Timer window (Step 06): C++ routes to the live Timers block and
-        // does NOT store in the registry. Phase 5 seam: drop + trace.
-        if (0x0400_0100..0x0400_0110).contains(&a) {
-            gtrace!("io seam: timer window write addr={:#010x} (Phase 5)", a);
+        // DMA window (Step 10c): fire the live-channel decode (the registry
+        // copy was already stored by the chain above, C++ parity).
+        if (0x0400_00B0..0x0400_00E0).contains(&a) {
+            self.dma_on_write(a, val, size);
+        }
+    }
+
+    // ------------------------------------------------------- DMA (Phase 4)
+    // The C++ `Dma` holds a `Bus*` backref and calls read32/write32/raiseIrq
+    // inside runChannel; in Rust the execution logic lives here (dma.rs is
+    // data-only -- see its module docs). All mirrors are 1:1 with dma.cpp.
+
+    /// C++ `Dma::onWrite` -- route a Bus MMIO write inside the DMA window
+    /// (the registry has already stored the bytes; this decodes the register
+    /// and arms/runs the channel).
+    fn dma_on_write(&mut self, a: u32, val: u32, size: u8) {
+        if !(DMA_BASE..DMA_BASE + DMA_SPAN).contains(&a) {
             return;
         }
-        if a == 0x0400_00F8 {
-            self.cart_cnt = val as u8;
-            return;
-        }
-        if let Some(apu) = self.apu.as_mut() {
-            if (0x0400_0060..0x0400_00B0).contains(&a) {
-                apu.on_write(a, val, size);
-                return;
+        let ch = ((a - DMA_BASE) / 12) as usize;
+        let base = DMA_BASE + ch as u32 * 12;
+        let old_h = self.dma.ch[ch].cnt_h;
+
+        for i in 0..u32::from(size) {
+            let off = (a + i) - base; // 0..15 (C++ computes it per byte)
+            let byte = ((val >> (8 * i)) & 0xFF) as u8;
+            if off < 4 {
+                let d = &mut self.dma.ch[ch];
+                d.sad = (d.sad & !(0xFF << (8 * off))) | ((byte as u32) << (8 * off));
+            } else if off < 8 {
+                let o = off - 4;
+                let d = &mut self.dma.ch[ch];
+                d.dad = (d.dad & !(0xFF << (8 * o))) | ((byte as u32) << (8 * o));
+            } else if off < 10 {
+                let o = off - 8;
+                let d = &mut self.dma.ch[ch];
+                d.cnt_l =
+                    ((u32::from(d.cnt_l) & !(0xFF << (8 * o))) | ((byte as u32) << (8 * o))) as u16;
+            } else {
+                let o = off - 10;
+                let sh = 8 * o;
+                let d = &mut self.dma.ch[ch];
+                // C++ shifts a u32 mask/value by `sh`; for o >= 4 (sh >= 32)
+                // that is UB (shift >= width). Never exercised by the golden
+                // ROMs (verified by the Phase 4 reference dumps); the Rust
+                // port drops the byte deterministically instead of panicking.
+                let merged = if sh >= 32 {
+                    u32::from(d.cnt_h)
+                } else {
+                    (u32::from(d.cnt_h) & !(0xFF << sh)) | ((byte as u32) << sh)
+                };
+                d.cnt_h = merged as u16;
             }
         }
-        // DMA window (Step 10c): C++ stores via the registry AND fires
-        // dma_.onWrite. Phase 5 seam: registry store only -- the busy bit is
-        // stale by design until the DMA module lands (Step 10c lesson).
-        if (0x0400_00B0..0x0400_00E0).contains(&a) {
-            gtrace!("io seam: DMA window write addr={:#010x} (Phase 5)", a);
+
+        let was_enabled = (old_h >> 15) & 1 != 0;
+        let now_enabled = (self.dma.ch[ch].cnt_h >> 15) & 1 != 0;
+        if now_enabled {
+            if self.dma.ch[ch].timing() == 0 {
+                // Immediate: run on the 0->1 enable edge. (Immediate+repeat
+                // is unusual; repeat is honored by the VBlank/HBlank
+                // signals.)
+                if !was_enabled {
+                    self.dma_run_channel(ch);
+                }
+            } else {
+                self.dma.ch[ch].queued = true; // VBlank(1)/HBlank(2)/special(3): wait for event
+            }
+        } else {
+            self.dma.ch[ch].queued = false;
         }
-        self.mmio.write(a, size, val);
+    }
+
+    /// C++ `Dma::runChannel` -- execute one channel's queued/immediate
+    /// transfer. Reads go through the bus WITHOUT trace (the C++ fetch path),
+    /// writes trace unconditionally (C++ write32/16 always traceMem) -- so
+    /// DMA writes appear in the MEM trace exactly like CPU writes.
+    fn dma_run_channel(&mut self, c: usize) {
+        if !self.dma.ch[c].enabled() {
+            return;
+        }
+        self.dma.ch[c].queued = false; // before the copy: re-entrancy guard for drain()
+
+        let n = self.dma.ch[c].transfers();
+        let w32 = self.dma.ch[c].word32();
+        let step = if w32 { 4u32 } else { 2 };
+        let sc = self.dma.ch[c].src_ctrl();
+        let dc = self.dma.ch[c].dest_ctrl();
+        let mut src = self.dma.ch[c].sad;
+        let mut dst = self.dma.ch[c].dad;
+        let dad0 = self.dma.ch[c].dad;
+
+        for _ in 0..n {
+            let unit = if w32 {
+                self.read32(src, 0, false)
+            } else {
+                u32::from(self.read16(src, 0, false))
+            };
+            if w32 {
+                self.write32(dst, unit, 0);
+            } else {
+                self.write16(dst, unit as u16, 0);
+            }
+            if sc == 0 {
+                src = src.wrapping_add(step);
+            } else if sc == 1 {
+                src = src.wrapping_sub(step);
+            }
+            if dc == 0 {
+                dst = dst.wrapping_add(step);
+            } else if dc == 1 {
+                dst = dst.wrapping_sub(step);
+            } else if dc == 3 {
+                dst = dad0; // increment + reload
+            }
+        }
+
+        if self.dma.ch[c].irq_on_end() {
+            self.raise_irq((1u32 << (8 + c)) as u16);
+        }
+        if self.dma.ch[c].repeat() {
+            self.dma.ch[c].queued = true; // re-arm for the next timing event (enable stays set)
+        } else {
+            self.dma.ch[c].cnt_h &= !0x8000u16; // enable auto-clears
+        }
+        // NOTE: the MMIO registry copy of CNT_H is not synced here
+        // (deviation): immediate transfers complete synchronously so the
+        // busy bit is never observable for them; deferred transfers keep
+        // enable set until the event. The onRead routing above serves the
+        // LIVE state (Step 10c lesson).
+    }
+
+    /// C++ `Dma::onRead` -- returns the LIVE register state (the busy bit;
+    /// the registry copy is stale by design).
+    fn dma_on_read(&self, a: u32, size: u8) -> u32 {
+        if !(DMA_BASE..DMA_BASE + DMA_SPAN).contains(&a) {
+            return 0;
+        }
+        let mut v = 0u32;
+        for i in 0..u32::from(size) {
+            let ai = a + i;
+            if ai >= DMA_BASE + DMA_SPAN {
+                break; // straddle past the window
+            }
+            let ch = ((ai - DMA_BASE) / 12) as usize;
+            let off = (ai - DMA_BASE) - ch as u32 * 12;
+            let d = &self.dma.ch[ch];
+            let byte = if off < 4 {
+                (d.sad >> (8 * off)) & 0xFF
+            } else if off < 8 {
+                (d.dad >> (8 * (off - 4))) & 0xFF
+            } else if off < 10 {
+                (u32::from(d.cnt_l) >> (8 * (off - 8))) & 0xFF
+            } else {
+                // Same UB-shift guard as dma_on_write (o >= 4 -> sh >= 32).
+                let sh = 8 * (off - 10);
+                if sh >= 32 {
+                    0
+                } else {
+                    (u32::from(d.cnt_h) >> sh) & 0xFF
+                }
+            };
+            v |= byte << (8 * i);
+        }
+        v
+    }
+
+    /// C++ `Dma::drain` -- flush queued transfers whose destination range
+    /// covers `addr` (the observable GBA drain behaviour). Called at the top
+    /// of ALL six bus accessors (C++ parity).
+    fn dma_drain(&mut self, addr: u32) {
+        for c in 0..4 {
+            let (queued, enabled, dad, transfers, unit) = {
+                let d = &self.dma.ch[c];
+                (d.queued, d.enabled(), d.dad, d.transfers(), d.unit_size())
+            };
+            if queued && enabled {
+                let lo = dad;
+                let hi = dad.wrapping_add(transfers.wrapping_mul(unit));
+                if addr >= lo && addr < hi {
+                    self.dma_run_channel(c);
+                }
+            }
+        }
+    }
+
+    /// C++ `Dma::signalVBlank` -- VBlank-timed transfers (once per frame,
+    /// pumped by the PPU at the line-160 entry).
+    pub fn dma_signal_vblank(&mut self) {
+        for c in 0..4 {
+            let (queued, enabled, timing) = {
+                let d = &self.dma.ch[c];
+                (d.queued, d.enabled(), d.timing())
+            };
+            if queued && enabled && timing == 1 {
+                self.dma_run_channel(c);
+            }
+        }
+    }
+
+    /// C++ `Dma::signalHBlank` -- HBlank-timed transfers (every line).
+    pub fn dma_signal_hblank(&mut self) {
+        for c in 0..4 {
+            let (queued, enabled, timing) = {
+                let d = &self.dma.ch[c];
+                (d.queued, d.enabled(), d.timing())
+            };
+            if queued && enabled && timing == 2 {
+                self.dma_run_channel(c);
+            }
+        }
+    }
+
+    /// C++ `Dma::triggerSpecial` -- run queued special-timing (sound) DMA
+    /// channels when the APU FIFO drops below the refill threshold (the
+    /// machine loop calls this on fifoLow; Step 10).
+    pub fn dma_trigger_special(&mut self) {
+        for c in 0..4 {
+            let (queued, enabled, timing) = {
+                let d = &self.dma.ch[c];
+                (d.queued, d.enabled(), d.timing())
+            };
+            if queued && enabled && timing == 3 {
+                self.dma_run_channel(c);
+            }
+        }
     }
 
     fn rom_word(&self, a: u32) -> u32 {
@@ -441,8 +851,9 @@ impl Bus {
     }
 
     pub fn read32(&mut self, a: u32, pc: u32, trace: bool) -> u32 {
-        // C++ runs `dma_.drain(a)` first; the DMA module lands in Phase 5
-        // (seam: no-op until then).
+        // C++ runs `dma_.drain(a)` first; pending DMA whose destination
+        // covers this address runs before the access (Step 06).
+        self.dma_drain(a);
         let v = if is_bios(a) {
             bios_word(a)
         } else if is_ewram(a) {
@@ -452,7 +863,7 @@ impl Bus {
         } else if is_iwram_mirror(a) {
             le_word(&self.iwram, (0x7F00 + (a & 0xFF)) as usize)
         } else if is_io(a) {
-            self.io_read(a, 4)
+            self.io_read32(a)
         } else if is_palette(a) {
             self.palette[((a & 0x3FE) >> 1) as usize] as u32
         } else if is_vram(a) {
@@ -476,6 +887,7 @@ impl Bus {
     }
 
     pub fn read16(&mut self, a: u32, pc: u32, trace: bool) -> u16 {
+        self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         let v: u16 = if is_bios(a) {
             let w = bios_word(a);
             if a & 2 != 0 {
@@ -490,7 +902,7 @@ impl Bus {
         } else if is_iwram_mirror(a) {
             le_word(&self.iwram, (0x7F00 + (a & 0xFF)) as usize) as u16
         } else if is_io(a) {
-            self.io_read(a, 2) as u16
+            self.io_read16(a)
         } else if is_palette(a) {
             self.palette[((a & 0x3FE) >> 1) as usize]
         } else if is_vram(a) {
@@ -513,6 +925,7 @@ impl Bus {
     }
 
     pub fn read8(&mut self, a: u32, pc: u32, trace: bool) -> u8 {
+        self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         let v: u8 = if is_bios(a) {
             (bios_word(a) >> ((a & 3) * 8)) as u8
         } else if is_ewram(a) {
@@ -522,7 +935,7 @@ impl Bus {
         } else if is_iwram_mirror(a) {
             self.iwram[(0x7F00 + (a & 0xFF)) as usize]
         } else if is_io(a) {
-            self.io_read(a, 1) as u8
+            self.io_read8(a)
         } else if is_palette(a) {
             (self.palette[((a & 0x3FE) >> 1) as usize] & 0xFF) as u8
         } else if is_vram(a) {
@@ -552,7 +965,7 @@ impl Bus {
     }
 
     pub fn write32(&mut self, a: u32, v: u32, pc: u32) {
-        // C++ runs `dma_.drain(a)` first; Phase 5 seam (no-op until then).
+        self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         if is_bios(a) {
             // BIOS is read-only (shim); writes ignored.
         } else if is_ewram(a) {
@@ -590,6 +1003,7 @@ impl Bus {
     }
 
     pub fn write16(&mut self, a: u32, v: u16, pc: u32) {
+        self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         if is_bios(a) {
             // BIOS is read-only (shim); writes ignored.
         } else if is_ewram(a) {
@@ -624,6 +1038,7 @@ impl Bus {
     }
 
     pub fn write8(&mut self, a: u32, v: u8, pc: u32) {
+        self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         if is_bios(a) {
             // BIOS is read-only (shim); writes ignored.
         } else if is_ewram(a) {

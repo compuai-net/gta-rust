@@ -15,8 +15,10 @@
 //!   single instance the Bus routes sound MMIO writes to, so semantics
 //!   match. A refactor to pointer-like sharing is unnecessary.
 //! * C++ wires `ppu(&bus)`/`cpu.bus = &bus` via pointers; the Rust CPU
-//!   takes the bus as a `MemBus` argument to `step()`, and the PPU bus hook
-//!   lands with the Phase 4 PPU port.
+//!   takes the bus as a `MemBus` argument to `step()`, and the PPU takes it
+//!   as an explicit `&mut Bus` argument to `step()` (Phase 4). The Bus keeps
+//!   a DISPSTAT/VCOUNT sync snapshot refreshed at the end of every PPU step
+//!   (ppu.rs module docs) instead of the C++ live pointer read.
 //! * `.sav` handling (C++ `bus.cartSave()` load/force) is a Phase 5 seam.
 //!   With the DEFAULT SavOpts the C++ boot's only effects are resolving
 //!   `savPath` and a failed `loadFile` (no .sav present) -> `sav_loaded =
@@ -179,7 +181,9 @@ impl Machine {
                     )
                 );
             }
-            self.ppu.step(c);
+            // C++ `ppu.step(c)` -- the Ppu holds a Bus* backref; Rust passes
+            // the bus explicitly (disjoint-field borrow: ppu + bus).
+            self.ppu.step(&mut self.bus, c);
             self.bus.step_timers(c); // Step 06: timers run on the master clock
                                      // Audio: target ~cycles/350 samples (~802/frame at 48 kHz /
                                      // ~59.73 Hz), CAPPED at the ring capacity (2 s = 96000):
@@ -208,7 +212,9 @@ impl Machine {
                 None => false,
             };
             if fifo_low {
-                self.bus.dma_mut().trigger_special();
+                // C++ `bus.dma().triggerSpecial()` -- the execution logic
+                // lives in the Bus (dma.rs is data-only; Phase 4).
+                self.bus.dma_trigger_special();
             }
         }
     }

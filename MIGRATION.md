@@ -118,6 +118,29 @@ PPU (1.117), APU (975), Bus (1.662) — zusammen ~9.900 Zeilen Zyklus-exakter Lo
 - `bus.cpp` (1.662) + `dma.cpp`: Busy-Bit-Clear via `onRead`-Routing in
   ALLEN Read-Pfaden (Step-10c-Lesson), kein Registry-Fallback für Live-Register.
 - Verifikation: `mode3/mode4/scroll/winfx/affine/timerscroll/dma3stream`-Goldens.
+- **Status 4 (2026-12-13):** PPU (Modi 0–5, affine BG2/3, Fenster, Color-FX,
+  OBJ inkl. SpongeBob-Tile-Wrap-Fix), Bus-Live-Routing (Timer/DMA/APU/CARTCNT)
+  und DMA-Engine portiert. **Golden-Gate: 7/7 pixelgenau** — `golden_render.rs`
+  rendert die 7 ROMs (10 Frames, drive-Protokoll wie das C++-CLI: EIN
+  absolutes Budget `frames*280_896`, NICHT run_frame×N) und vergleicht den
+  RGB888-Stream (C++-CLI-Formel `rgb555_to_rgb888` 1:1) byte-identisch gegen
+  rohe Golden-Dumps (`crates/gba-tests/golden/*.rgb`, aus den C++-PNGs
+  erzeugt, nach Verifizierung dass ein frischer C++-Render je ROM
+  byte-identisch zum committed Golden ist). Zusätzlich Zyklen-Gate je ROM
+  gegen die C++-CLI-Aufzeichnungen (2.808.960/2.808.961).
+- **Zwei Funde beim Gate:** (1) Der BIOS-Shim-Handler-Block stand im ersten
+  Port bei 0x100/0x120 statt 0x140/0x160 (16 Wörter zu tief transkribiert) —
+  der IRQ-Vektor `b 0x140` sprang auf Nullen, die CPU driftete in den
+  Reserved-Space (timerscroll/dma3stream blieben schwarz, obwohl Timer+IF+IME
+  korrekt liefen). Wortgetreu gegen `bios_shim.inc` korrigiert + paritätstest
+  `bios_shim_words_parity` (inkl. Regression-Guards 0x100/0x120==0); der alte
+  `bios_shim_region`-Test pinnte den Fehler selbst mit — korrigiert.
+  (2) `io_write` als else-if-Kette: mit attached APU und Adresse außerhalb des
+  Sound-Fensters verschluckte der APU-Zweig den Registry-Fallback
+  (`sound_window_routing`-Test fing es) — explizites `routed`-Tracking.
+- Suite: **71/71 Tests grün** (bus_mmio 15, golden_render 7, trace_contract
+  8, apu 23, …), clippy 0, fmt sauber. Phase-3.3-Trace-Vertrag (dummy.gba)
+  unverändert byte-identisch.
 
 ### Phase 5 — Timer, Cart-Medien, Savestates (~1 Woche)
 - `timers.cpp`, `cart_save.cpp` (SRAM/Flash-CFI/EEPROM inkl. DMA3 +
