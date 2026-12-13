@@ -38,6 +38,10 @@ pub struct Config {
     pub bench: bool,
     /// Real GBA BIOS image path ("" = BIOS-less shim, default).
     pub bios_path: String,
+    /// Headless key-injection script, e.g. "30:down:8,60:a:8". Empty = no
+    /// keys (default). When non-empty the driver runs frame-by-frame so the
+    /// script's press/release edges land on frame boundaries.
+    pub key_script: String,
 }
 
 impl Default for Config {
@@ -55,6 +59,7 @@ impl Default for Config {
             load_state_path: String::new(),
             bench: false,
             bios_path: String::new(),
+            key_script: String::new(),
         }
     }
 }
@@ -83,6 +88,60 @@ fn base_name(p: &str) -> String {
 /// The full run, mirroring C++ `gba_run` step for step. Returns the exit
 /// code (0 ok, 1 ROM load failure, 2 EWRAM self-test mismatch, 3 state I/O)
 /// and fills `res` (the C++ out-parameter).
+
+/// GBA key bit masks (raw pressed bits as fed to KEYINPUT, active-low).
+pub const KEY_A: u16 = 0x0001;
+pub const KEY_B: u16 = 0x0002;
+pub const KEY_SELECT: u16 = 0x0004;
+pub const KEY_START: u16 = 0x0008;
+pub const KEY_RIGHT: u16 = 0x0010;
+pub const KEY_LEFT: u16 = 0x0020;
+pub const KEY_UP: u16 = 0x0040;
+pub const KEY_DOWN: u16 = 0x0080;
+pub const KEY_R: u16 = 0x0100;
+pub const KEY_L: u16 = 0x0200;
+
+fn key_mask(name: &str) -> Option<u16> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "a" => KEY_A,
+        "b" => KEY_B,
+        "select" => KEY_SELECT,
+        "start" => KEY_START,
+        "right" => KEY_RIGHT,
+        "left" => KEY_LEFT,
+        "up" => KEY_UP,
+        "down" => KEY_DOWN,
+        "r" => KEY_R,
+        "l" => KEY_L,
+        _ => return None,
+    })
+}
+
+/// Parse a headless key script: comma-separated `frame:key[:hold]` events
+/// (frame = 0-based absolute frame index; hold = frames the key stays
+/// pressed, default 8). Returns (press_frame, mask, release_frame) triples.
+pub fn parse_key_script(spec: &str) -> std::result::Result<Vec<(u64, u16, u64)>, String> {
+    let mut out = Vec::new();
+    for ev in spec.split(',').filter(|s| !s.trim().is_empty()) {
+        let parts: Vec<&str> = ev.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            return Err(format!("key event '{ev}': want frame:key[:hold]"));
+        }
+        let frame: u64 = parts[0].trim().parse().map_err(|_| format!("key event '{ev}': bad frame"))?;
+        let mask = key_mask(parts[1]).ok_or_else(|| format!("key event '{ev}': unknown key '{}'", parts[1]))?;
+        let hold: u64 = if parts.len() == 3 {
+            parts[2].trim().parse().map_err(|_| format!("key event '{ev}': bad hold"))?
+        } else {
+            8
+        };
+        if hold == 0 {
+            return Err(format!("key event '{ev}': hold must be >= 1"));
+        }
+        out.push((frame, mask, frame + hold));
+    }
+    Ok(out)
+}
+
 pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     let mut m = Machine::new();
     if !cfg.bios_path.is_empty() && !m.load_bios(&cfg.bios_path) {
@@ -228,7 +287,33 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
         };
     // Step 13: wall-clock timing of the emulation loop.
     let t_start = Instant::now();
-    m.run_to_cycle(budget, hb_every);
+    if cfg.key_script.is_empty() {
+        m.run_to_cycle(budget, hb_every);
+    } else {
+        // Headless input: run frame-by-frame so key press/release edges land
+        // exactly on frame boundaries (the ROM polls KEYINPUT at vblank).
+        let events = match parse_key_script(&cfg.key_script) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 4;
+            }
+        };
+        let mut f = base_cycles / K_FRAME_CYCLES;
+        while f * K_FRAME_CYCLES < budget {
+            for &(press_f, mask, release_f) in &events {
+                if press_f == f {
+                    m.bus.set_key(mask, true);
+                }
+                if release_f == f {
+                    m.bus.set_key(mask, false);
+                }
+            }
+            let end = ((f + 1) * K_FRAME_CYCLES).min(budget);
+            m.run_to_cycle(end, hb_every);
+            f += 1;
+        }
+    }
     let real_seconds = t_start.elapsed().as_secs_f64();
     let cycles = m.cpu.cycles;
 

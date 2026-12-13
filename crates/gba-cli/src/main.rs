@@ -40,6 +40,7 @@ fn usage() {
          \x20     --save-state <p>  write the full machine state to <p> after the run [Step 12]\n\
          \x20     --load-state <p>  load machine state from <p> at boot, then run --frames more\n\
          \x20     --bios <path>     real GBA BIOS image (emibios/gba_bios.bin); boot enters at 0x00000000\n\
+         \x20     --keys <script>   headless key script frame:key[:hold], comma-separated (a b select start up down left right r l)\n\
          \x20     --bench           print wall-clock speed vs. real GBA (Step 13 perf)\n"
     );
 }
@@ -177,6 +178,8 @@ fn main() {
             cfg.bench = true;
         } else if a == "--bios" {
             cfg.bios_path = need!("--bios");
+        } else if a == "--keys" {
+            cfg.key_script = need!("--keys");
         } else {
             eprintln!("error: unknown option '{}'", a);
             usage();
