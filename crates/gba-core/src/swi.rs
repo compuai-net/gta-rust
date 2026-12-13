@@ -37,6 +37,8 @@ impl Cpu {
             0x16 => self.svc_diff8_wram(bus),
             0x17 => self.svc_diff8_vram(bus),
             0x18 => self.svc_diff16(bus),
+            0x14 => self.svc_rl_uncomp_wram(bus),
+            0x15 => self.svc_rl_uncomp_vram(bus),
             _ => {} // unimplemented SWI: no-op
         }
     }
@@ -271,5 +273,92 @@ impl Cpu {
         self.r[1] = dst.wrapping_add(nhw.wrapping_mul(2));
         self.r[3] = r3_val;
     }
+
+    // ------------------------------------------------------------------
+    // SWI 0x14 / 0x15 -- Run-Length unpack
+    // ------------------------------------------------------------------
+    /// Source layout: 32-bit header (bits 8-31 = decompressed size in bytes,
+    /// type tag 0x30), then blocks of {flag byte, payload}. flag bit7 = 1 ->
+    /// run of (flag & 0x7f) + 3 copies of the single following data byte;
+    /// bit7 = 0 -> literal block of (flag & 0x7f) + 1 copied bytes. Blocks
+    /// always run in full: a final block may overshoot the declared size (the
+    /// signed remaining-count goes negative and the loop exits). Mirrors
+    /// emibios `rl.s` + the Zig `RLUnComp` vectors (codec.rl).
+    ///
+    /// Returns the decompressed output bytes and the number of stream bytes
+    /// consumed (from src+4).
+    fn rl_decode<B: MemBus>(bus: &mut B, src: u32, size: u32, pc: u32) -> (Vec<u8>, u32) {
+        let mut out: Vec<u8> = Vec::new();
+        let mut sp = src.wrapping_add(4);
+        let mut remaining: i32 = size as i32;
+        while remaining > 0 {
+            let flag = bus.read8(sp, pc, false);
+            sp = sp.wrapping_add(1);
+            if flag & 0x80 != 0 {
+                let count = ((flag & 0x7f) as i32) + 3;
+                let data = bus.read8(sp, pc, false);
+                sp = sp.wrapping_add(1);
+                for _ in 0..count {
+                    out.push(data);
+                }
+                remaining -= count;
+            } else {
+                let count = ((flag & 0x7f) as i32) + 1;
+                for _ in 0..count {
+                    let b = bus.read8(sp, pc, false);
+                    sp = sp.wrapping_add(1);
+                    out.push(b);
+                }
+                remaining -= count;
+            }
+        }
+        (out, sp.wrapping_sub(src.wrapping_add(4)))
+    }
+
+    /// SWI 0x14 RLUnCompReadNormalWrite8bit (WRAM): run-length, byte writes.
+    /// r0 = src+4 + bytes consumed, r1 = dst + bytes written, r3 = 0x170,
+    /// r2 preserved. size 0 / BIOS-region source -> nothing written.
+    pub fn svc_rl_uncomp_wram<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
+        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+            self.r[0] = src.wrapping_add(4);
+            self.r[3] = 0x170;
+            return;
+        }
+        let (out, consumed) = Self::rl_decode(bus, src, size, self.r[15]);
+        for (i, &b) in out.iter().enumerate() {
+            bus.write8(dst.wrapping_add(i as u32), b, self.r[15]);
+        }
+        self.r[0] = src.wrapping_add(4).wrapping_add(consumed);
+        self.r[1] = dst.wrapping_add(out.len() as u32);
+        self.r[3] = 0x170;
+    }
+
+    /// SWI 0x15 RLUnCompReadNormalWrite16bit (VRAM): run-length, halfword
+    /// buffered writes. Same decode as 0x14; output is packed into halfwords
+    /// (out[2j] | out[2j+1]<<8), floor(len/2) halfwords written (an odd
+    /// trailing byte is not written). r1 = dst + 2*floor(len/2), r3 = 0x170.
+    pub fn svc_rl_uncomp_vram<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
+        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+            self.r[0] = src.wrapping_add(4);
+            self.r[3] = 0x170;
+            return;
+        }
+        let (out, consumed) = Self::rl_decode(bus, src, size, self.r[15]);
+        let pairs = out.len() / 2;
+        for j in 0..pairs {
+            let hw = (out[2 * j] as u32) | ((out[2 * j + 1] as u32) << 8);
+            bus.write16(dst.wrapping_add(j as u32 * 2), hw as u16, self.r[15]);
+        }
+        self.r[0] = src.wrapping_add(4).wrapping_add(consumed);
+        self.r[1] = dst.wrapping_add(pairs as u32 * 2);
+        self.r[3] = 0x170;
+    }
 }
+
 
