@@ -1354,6 +1354,25 @@ impl Cpu {
             }
             cost = 2;
         }
+        // ---- ADR (op11 = 0x14, 0xA0xx): Rd = Align(PC,4) + imm8*4 ----
+        // ARMv4T THUMB ADR T1: PC = addr + 4 (= pc_base); word-aligned base
+        // per the ARM semantics ("in Thumb state, ADR can generate
+        // word-aligned addresses only"). Root cause of the Zelda Minish Cap
+        // runaway: this range used to fall through to the NOP fallback, so
+        // `adr r1,#4; bx r1` (IWRAM 0x03004052) kept r1 stale and the bx
+        // branched to garbage. The C++ reference has the same gap (legacy).
+        else if op11 == 0x14 {
+            let rd = ((hw >> 8) & 7) as usize;
+            let imm8 = hw & 0xFF;
+            self.r[rd] = (pc_base & !3u32).wrapping_add(imm8 << 2);
+        }
+        // ---- ADD Rd, SP (op11 = 0x15, 0xA8xx): Rd = SP + imm8*4 ----
+        // Flags untouched (capstone sweep: 0xa804 -> "add r0, sp, #0x10").
+        else if op11 == 0x15 {
+            let rd = ((hw >> 8) & 7) as usize;
+            let imm8 = hw & 0xFF;
+            self.r[rd] = self.r[13].wrapping_add(imm8 << 2);
+        }
         // ---- ADD/SUB SP (0xB0xx) + PUSH (0xB4xx/0xB5xx) ----
         else if op11 == 0x16 {
             // 0xB000-0xB7FF
@@ -1926,4 +1945,123 @@ mod tests {
         assert_eq!(op2, 0xABCD, "LSL #0 stays a no-op");
         assert!(carry, "LSL #0 preserves carry");
     }
+    // ---- THUMB ADR / ADD Rd,SP (Zelda Minish Cap runaway root cause) ----
+
+    /// Minimal BIOS-less bus: byte map, enough for instruction fetch + writes.
+    struct TestBus {
+        mem: std::collections::HashMap<u32, u8>,
+    }
+
+    impl TestBus {
+        fn new() -> Self {
+            Self {
+                mem: std::collections::HashMap::new(),
+            }
+        }
+        fn put16(&mut self, addr: u32, hw: u16) {
+            self.mem.insert(addr, (hw & 0xFF) as u8);
+            self.mem.insert(addr.wrapping_add(1), (hw >> 8) as u8);
+        }
+    }
+
+    impl MemBus for TestBus {
+        fn read32(&mut self, addr: u32, _pc: u32, _trace: bool) -> u32 {
+            let mut v = 0u32;
+            for i in 0..4u32 {
+                v |= (self.mem.get(&addr.wrapping_add(i)).copied().unwrap_or(0) as u32) << (8 * i);
+            }
+            v
+        }
+        fn read16(&mut self, addr: u32, _pc: u32, _trace: bool) -> u16 {
+            let lo = self.mem.get(&addr).copied().unwrap_or(0) as u16;
+            let hi = self.mem.get(&addr.wrapping_add(1)).copied().unwrap_or(0) as u16;
+            lo | (hi << 8)
+        }
+        fn read8(&mut self, addr: u32, _pc: u32, _trace: bool) -> u8 {
+            self.mem.get(&addr).copied().unwrap_or(0)
+        }
+        fn write32(&mut self, addr: u32, val: u32, _pc: u32) {
+            for i in 0..4u32 {
+                self.mem.insert(addr.wrapping_add(i), (val >> (8 * i)) as u8);
+            }
+        }
+        fn write16(&mut self, addr: u32, val: u16, _pc: u32) {
+            self.mem.insert(addr, (val & 0xFF) as u8);
+            self.mem.insert(addr.wrapping_add(1), (val >> 8) as u8);
+        }
+        fn write8(&mut self, addr: u32, val: u8, _pc: u32) {
+            self.mem.insert(addr, val);
+        }
+        fn raise_irq(&mut self, _mask: u16) {}
+        fn consume_halt(&mut self) -> bool {
+            false
+        }
+    }
+
+    /// step_thumb PC model: r[15] == addr + 8.
+    fn thumb_pc(cpu: &mut Cpu, addr: u32) {
+        cpu.r[15] = addr.wrapping_add(8);
+    }
+
+    #[test]
+    fn thumb_adr_align_pc_plus_imm() {
+        // ARMv4T THUMB ADR T1: Rd = Align(PC, 4) + (imm8 << 2), PC = addr + 4
+        // (ISA reference pseudocode; ARM SDT: Thumb ADR generates word-aligned
+        // addresses only). Goldens are spec-derived, never decoder-derived.
+        //
+        // Golden 1 -- the exact Zelda Minish Cap word at IWRAM 0x03004052
+        // (`adr r1, #4`, hw 0xA101): Align(0x03004056, 4) + 4 = 0x03004058.
+        // Before the fix this range fell through to the NOP fallback, r1 kept
+        // its stale value and the following `bx r1` branched to garbage.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0300_4052, 0xA101); // adr r1, #4
+        thumb_pc(&mut cpu, 0x0300_4052);
+        cpu.r[1] = 0xDEAD_BEEF; // stale value must be overwritten
+        let cost = cpu.step_thumb(&mut bus);
+        assert_eq!(cost, 1);
+        assert_eq!(cpu.r[1], 0x0300_4058);
+
+        // Golden 2 -- imm8 = 0xFF (+1020), PC base already 4-aligned.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_0000, 0xA7FF); // adr r7, #0x3fc
+        thumb_pc(&mut cpu, 0x0800_0000);
+        cpu.step_thumb(&mut bus);
+        assert_eq!(cpu.r[7], 0x0800_0400); // 0x08000004 + 1020
+
+        // Golden 3 -- unaligned PC base rounds DOWN: Align(0x03004052, 4).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0300_404E, 0xA400); // adr r4, #0
+        thumb_pc(&mut cpu, 0x0300_404E);
+        cpu.step_thumb(&mut bus);
+        assert_eq!(cpu.r[4], 0x0300_4050);
+    }
+
+    #[test]
+    fn thumb_add_rd_sp_leaves_flags() {
+        // ADD (SP plus immediate) T2, 0xA8xx: Rd = SP + imm8*4, flags UNTOUCHED
+        // (capstone sweep: 0xa804 -> "add r0, sp, #0x10", no 's').
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0200_0000, 0xA804); // add r0, sp, #0x10
+        thumb_pc(&mut cpu, 0x0200_0000);
+        cpu.r[13] = 0x0300_7F00;
+        cpu.cpsr = 0xF000_0000; // N|Z|C|V set
+        let cost = cpu.step_thumb(&mut bus);
+        assert_eq!(cost, 1);
+        assert_eq!(cpu.r[0], 0x0300_7F10);
+        assert_eq!(cpu.cpsr, 0xF000_0000, "ADD Rd,SP must not touch flags");
+
+        // Max immediate, Rd=7: 0xAFFF (bits[10:8]=111) -> r7 = SP + 1020.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0200_0002, 0xAFFF); // add r7, sp, #0x3fc
+        thumb_pc(&mut cpu, 0x0200_0002);
+        cpu.r[13] = 0x0300_7F00;
+        cpu.step_thumb(&mut bus);
+        assert_eq!(cpu.r[7], 0x0300_82FC);
+    }
 }
+
