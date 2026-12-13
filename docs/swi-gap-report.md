@@ -207,39 +207,60 @@ zurueckgesetztem operand2-Fix — kein Impact dieses Chats). Fix: Body in einen
 64-MB-Stack-Thread gepackt (Pattern wie `cart_persistence`). Suite danach
 **165/165 gruen** (`cargo test --workspace`).
 
-### 6.5 Menü-vs-State-inkonsistenz im `--bios`-Pfad (dieser Chat)
+### 6.5 Menü-vs-State-Inkonsistenz im `--bios`-Pfad (dieser Chat, revidiert)
 
-Eine frühere Fassung von §6.3 erklärte das ROM-On-Screen-Menü pauschal als
-„Render-Artefakt" mit „Platzhalter-Werten". **Das ist so nicht korrekt.** Eine
-VRAM-Dump-Untersuchung (desselbe `swisuite --dumpmem`, VRAM @ `0x6000000` =
-Datei-Offset `32768+262144`) zeigt:
+Eine frühere Fassung dieses Abschnitts behauptete, die ROM-Suite-Namen
+passten „nicht zum verfügbaren emibios-Quellbaum". **Das ist falsch und wird
+hiermit korrigiert:** Der Baum `/workspace/.tmp/emibios-src` *ist* die
+SWITESTS-ROM-Quelle (`rom/swi_harness.zig`, `rom/main.zig`,
+`tests/**/swi_*_test.zig`); die im ROM-Binär sichtbaren Suite-Namen
+(`ArcTan2`, `BgAffineSet`, `MidiKey2Freq`, `BitUnPack`, `HuffUnComp`, …)
+kommen im Baum vor. Es ist also dieselbe SWI-Test-Familie.
 
-| Pfad | Menü-Titel (VRAM) | EWRAM-`State` | konsistent? |
-|------|-------------------|---------------|-------------|
-| nativ | **108/544** | 108/544 | **ja** |
-| `--bios` | **231/665** | 110/544 | **nein** |
+**Reproduzierbarer Befund** (frischer Lauf, `swisuite --bios … --single
+--dumpmem`, VRAM @ Datei-Offset 294912, 240×160×16bpp dekodiert):
 
-- **Nativ** rendert das Menü `108/544` und die Suitenzeilen `06/17` — exakt
-  konsistent mit dem gelesenen `State`/Summary. Das native Menü ist damit
-  **verlässlich**, kein Artefakt.
-- **`--bios`** rendert `231/665`, während derselbe Lauf `State` = `110/544`
-  meldet. Menü und `State` widersprechen sich im BIOS-Pfad.
+| Pfad | Menü-Titel (VRAM) | Suitenzeilen (VRAM) | EWRAM-`summary` @0x02026800 | konsistent? |
+|------|-------------------|---------------------|------------------------------|-------------|
+| nativ | **108/544** | `06/17` … (echt) | **108/544** (Magic `UIOK`) | **ja** |
+| `--bios` | **231/665** | `04/28` … (uniform) | **110/544** (Magic `UIOK`) | **nein** |
 
-Weitere Beobachtungen:
-- Das `cases[]`-Array (einzelne Testfall-Records) ist in **beiden** Pfaden fast
-  leer (`pass` = 0 für alle, nur `case[0]` „division" benannt), obwohl
-  `tests[].pass` auf 110 (bzw. Menü 231) summiert.
-- Die im ROM-Binär vorkommenden Suiten-/Fall-Namen passen **nicht** zum
-  verfügbaren emibios-Quellbaum (`switest.zig`, `suite_defs.zig`) — die
-  `test_rom.gba` wurde aus **anderer/älterer** Quellversion gebaut. Menü- und
-  `State`-Logik lassen sich deshalb nicht abschließend gegeneinander prüfen.
+Die `summary` wird vom Binär selbst aus `totals()` geschrieben
+(`rom/main.zig:572-576`: `summary[1]=pass`, `summary[2]=total`,
+`summary[0]=UI_MAGIC=0x4b4f4955`); mein Tool liest Magic + Werte korrekt.
+Laut Baum nutzt der Menü-Titel **dieselbe** `totals()`-Funktion
+(`rom/main.zig:363` → `drawTitleBar("TEST SUITES", t.pass, t.total)`,
+`totals()` summiert `st.tests[k].pass/.n`, Zeilen 351-359). Nach dem
+synchronen `runAll()` ist `st.tests[]` fixiert — Menü-Titel und `summary`
+müssten also **identisch** sein.
 
-**Folge:** Die in §6.3 aufgestellten „3 MATH-Suiten-Unterschiede (108 vs 110)"
-basieren auf den `State`-Reads und sind als solche korrekt — aber das BIOS-Menü
-(`231/665`) ist **intern inkonsistent** zum BIOS-`State` (`110/544`). Der
-wahre BIOS-Pfad-Endwert ist damit **nicht abschließend geklärt**; eine Klärung
-erfordert den passenden ROM-Quellstand oder einen Referenz-GBA-Emulator
-(Zyklus-Parität). Der native Pfad ist in seinem Reporting **selbst-konsistent**.
+Im `--bios`-Pfad tun sie das **nicht**: Der Binär rendert `231/665` (+
+uniforme `04/28`-Zeilen) im Menü, schreibt aber `110/544` in die `summary`.
+Da die `summary` die vom Binär selbst berechneten `totals()` ist (und im
+nativen Pfad Menü + `summary` übereinstimmen), gilt:
 
-Reproduktion: `swisuite test_rom.gba --bios emibios_gba_bios.bin --dumpmem x.bin`
-(VRAM @ Datei-Offset `32768+262144` dekodieren) gegen den `State`-Read.
+- **Verlässlicher Endwert = die EWRAM-`summary`**: nativ **108/544**,
+  `--bios` **110/544**.
+- Das **BIOS-On-Screen-Menü (`231/665`, `04/28`) ist unzuverlässig** — es
+  widerspricht der eigenen `summary` desselben Laufs. Die uniformen `04/28`-
+  Zeilen und der Total-Wert `665` (weder `n_cases`=531 noch Σ`tests[].n`=544)
+  deuten auf eine Platzhalter-/Fehlerrendung hin.
+
+**Einordnung:** Dass der Menü-Titel im Binär **nicht** der `totals()`-Logik
+des Baums folgt, obwohl Baum + `summary` konsistent wären, deutet darauf hin,
+dass `test_rom.gba` aus einer **anderen Source-Revision** als der verfügbare
+Baum gebaut wurde. `emibios-src` liegt hier als **Single-Commit-Snapshot**
+(`git rev-list --count` = 1) vor — die exakte Binär-Revision lässt sich in
+dieser Umgebung **nicht** mehr auflösen. Für eine abschließende Klärung
+wäre der Quellstand nötig, aus dem `test_rom.gba` tatsächlich gebaut wurde
+(oder ein Referenz-GBA-Emulator für Zyklus-Parität).
+
+**Unverändert gültig** bleibt: Beide Pfade laufen dieselben 32 Suiten
+(Σn = 544, `n_cases` = 531); die 3 abweichenden MATH-Suiten aus §6.3
+(`BitUnPack` 0→6, `Arc` 6→4, `Cpu` 6→4) stammen aus den verlässlichen
+`summary`/`tests[]`-Reads und sind echte nativ-vs-BIOS-Verhaltens-
+Unterschiede.
+
+Reproduktion: `swisuite test_rom.gba --bios emibios_gba_bios.bin --single
+--dumpmem x.bin`; VRAM @ Datei-Offset 294912 (240×160×2) dekodieren und
+gegen den `summary`-Read (`summary=…/…` im Tool-Output) stellen.
