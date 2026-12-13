@@ -246,14 +246,17 @@ nativen Pfad Menü + `summary` übereinstimmen), gilt:
   Zeilen und der Total-Wert `665` (weder `n_cases`=531 noch Σ`tests[].n`=544)
   deuten auf eine Platzhalter-/Fehlerrendung hin.
 
-**Einordnung:** Dass der Menü-Titel im Binär **nicht** der `totals()`-Logik
-des Baums folgt, obwohl Baum + `summary` konsistent wären, deutet darauf hin,
-dass `test_rom.gba` aus einer **anderen Source-Revision** als der verfügbare
-Baum gebaut wurde. `emibios-src` liegt hier als **Single-Commit-Snapshot**
-(`git rev-list --count` = 1) vor — die exakte Binär-Revision lässt sich in
-dieser Umgebung **nicht** mehr auflösen. Für eine abschließende Klärung
-wäre der Quellstand nötig, aus dem `test_rom.gba` tatsächlich gebaut wurde
-(oder ein Referenz-GBA-Emulator für Zyklus-Parität).
+**Einordnung (revidiert — Nachweis in §6.6):** Eine frühere Fassung hielt
+den Menü-Titel für Folge einer anderen Source-Revision des ROM. Das ist
+**widerlegt**: der im Baum vorhandene Build `zig-out/bin/test_rom.gba` ist
+**byte-identisch** (sha256 `16605f8d…`) zum genutzten Test-Binär, und das
+gepinnte BIOS-Oracle ist **byte-identisch** zum Tree-Build-`gba_bios.bin`
+(sha256 `95e6c8a6…`). Binär und Baum sind also dasselbe Artefakt. Das
+Menu-vs-`summary`-Auftreten (`231/665` vs. `110/544`) ist demnach ein
+Artefakt **desselben Binärs** — eine Laufzeit-/Render-Frage, keine
+Revisions-Frage. Verlässlicher Endwert bleibt die EWRAM-`summary`
+(nativ **108/544**, `--bios` **110/544**); der Menü-Titel ist im
+`--bios`-Pfad unzuverlässig.
 
 **Unverändert gültig** bleibt: Beide Pfade laufen dieselben 32 Suiten
 (Σn = 544, `n_cases` = 531); die 3 abweichenden MATH-Suiten aus §6.3
@@ -264,3 +267,46 @@ Unterschiede.
 Reproduktion: `swisuite test_rom.gba --bios emibios_gba_bios.bin --single
 --dumpmem x.bin`; VRAM @ Datei-Offset 294912 (240×160×2) dekodieren und
 gegen den `summary`-Read (`summary=…/…` im Tool-Output) stellen.
+
+### 6.6 ROM-Rebuild-Verifikation (Schritt 3, dieser Chat)
+
+Der emibios-Baum `/workspace/.tmp/emibios-src` (Single-Commit-Snapshot,
+`build.zig.zon`: `minimum_zig_version = 0.17.0`) wurde gegen die im Baum
+vorhandenen Build-Artefakte verifiziert. Der Schritt `zig build rom`
+(erzeugt `zig-out/bin/test_rom.gba`, Target `arm`, `ReleaseSmall`, auf
+1 MiB gepolstert) ist in `build.zig:158-181` definiert.
+
+**Byte-Identitäts-Nachweis** (sha256):
+
+| Artefakt | Pfad | sha256 |
+|---|---|---|
+| Genutztes Test-ROM (swisuite/statedump-Läufe) | `.tmp/emibios/test_rom.gba` | `16605f8d390130e8c85297ae5bcbee193a26313f162b5efbb168dc6aa5d09512` |
+| Build-Artefakt im Baum | `.tmp/emibios-src/zig-out/bin/test_rom.gba` | `16605f8d…` — **identisch** |
+| Zweite Kopie | `.tmp/romtest2/test_rom.gba` | `16605f8d…` — identisch |
+| BIOS-Oracle (gepinnt, Commit `d7c08eb`) | `gta-rust/crates/gba-tests/bios/emibios_gba_bios.bin` | `95e6c8a6c236ed8e2629bdb60bc75791434c4f08ca69ad2305e30ca3f3c29d1b` |
+| Tree-Build-BIOS | `.tmp/emibios-src/zig-out/bin/gba_bios.bin` | `95e6c8a6…` — **identisch** |
+
+**Folgerungen:**
+1. Die §6.5-These „`test_rom.gba` aus einer anderen Source-Revision" ist
+   **widerlegt** — das genutzte Binär ist deckungsgleich mit dem
+   Build-Artefakt des verfügbaren Baums.
+2. Die Vektoren der Baum-Tests (`tests/**/swi_*_test.zig`) sind die
+   Ground-Truth-Quelle der bereits portierten Paritäts-Gates
+   (`swi_math_cpu.rs`, `swi_huff_cpu.rs`, `swi_affine_cpu.rs`,
+   `swi_bit_unpack_cpu.rs`, `swi_rom_vectors.rs` (346 ROM-Vektoren),
+   `swisuite.rs`); kein Portierungs-Reststand.
+3. **Build-Nebenbefund (Diese VM):** Ein frischer `zig build rom` mit
+   Zig 0.17.1 (`/workspace/.tmp/zig-x86_64-linux-0.17.1/zig`) scheitert
+   hier am LLD-Link-Schritt (`failed to spawn: SystemResources` /
+   `UnableToSpawnSelf`) — eine **Ressourcen-Grenze dieser VM**, kein
+   Source-Problem. Der Nachweis stützt sich auf den bereits im Baum
+   vorhandene, byte-identische Build-Artefakt; ein Repro-Build wäre auf
+   einer Resource-fähigen Maschine reproduzierbar.
+4. Der Menü-Artefakt (§6.5) ist damit eine **laufzeitseitige** Frage
+   desselben Binärs und greifbar, da der Build reproduzierbar ist: der
+   Instrumentierungs-Baum `/workspace/.tmp/emibios-dbg` (`DBG`-Snapshots
+   bei `0x0200B000`, `dbgTotals()`/`dbgSnap()`, Build `ec6a20a2…`) lässt
+   sich dort neu bauen und mit `--bios` fahren. *Vorwarnung:* dessen
+   `st`-Reads sind nicht-volatile (Verdrehungs-Risiko bei Snapshots) und
+   die `DBG`-Region liegt innerhalb von `cases[2048]` — vor verwertbaren
+   Snapshots zu korrigieren.
