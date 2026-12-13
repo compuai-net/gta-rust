@@ -18,7 +18,7 @@ const TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
 /// C++ cycle totals for `--frames 10` (recorded 2026-12-13, identical to the
 /// golden_render.rs table -- re-derived from the C++ CLI).
-const CYCLES: [(&str, u64); 8] = [
+const CYCLES: [(&str, u64); 11] = [
     ("dummy", 2_808_960),
     ("scroll", 2_808_961),
     ("mode3", 2_808_961),
@@ -27,6 +27,10 @@ const CYCLES: [(&str, u64); 8] = [
     ("affine", 2_808_961),
     ("timerscroll", 2_808_960),
     ("dma3stream", 2_808_961),
+    // Phase 7 sweep additions (recorded 2026-12-13 from the C++ CLI).
+    ("keys", 2_808_961),
+    ("psg", 2_808_961),
+    ("fifo_stress", 2_808_960),
 ];
 
 fn run(args: &[&str]) -> (String, String, i32) {
@@ -88,10 +92,22 @@ fn png_wav_cycle_parity_all_roms() {
 
 /// --trace logs: byte parity with the C++ goldens (recorded WITH --dump-ewram;
 /// verified empirically against the C++ CLI before writing this test).
+/// Phase 7: every trace under 1 MB is checked in and byte-compared. The three
+/// huge ones (fifo_stress 4.3 MB, dma3stream 11 MB, affine 23 MB) stay out of
+/// git; those ROMs are covered by cycle+PNG+WAV parity instead.
 #[test]
 fn trace_parity_dump_ewram() {
     std::fs::create_dir_all(TMP).unwrap();
-    for name in ["dummy", "scroll"] {
+    for name in [
+        "dummy",
+        "psg",
+        "winfx",
+        "keys",
+        "scroll",
+        "timerscroll",
+        "mode4",
+        "mode3",
+    ] {
         let rom = format!("{ROMS}/{name}.gba");
         let trace_out = format!("{TMP}/{name}_parity.trace.log");
         let (_so, _se, rc) = run(&[

@@ -16,8 +16,8 @@ neu in Rust implementieren.
 - [x] Phase 4: PPU (Modi 0–5) + DMA/Bus/Timer (7/7 Golden-Renders pixelgenau)
 - [x] Phase 5: Cart-Medien + Savestates (96/96 Cart, Blob SHA256-identisch)
 - [x] Phase 6a: CLI + native Rust-API (82/82 Suite, CLI-Goldens byte-/pixel-identisch)
-- [ ] Phase 6b: GUI (sdl2-Crate, headless-Parität AE=0)
-- [ ] Phase 7: parity-complete + Release
+- [x] Phase 6b: GUI (handgeschriebene SDL2-FFI, headless-Parität AE=0, Zyklus-Parität byte-identisch zur C++-GUI)
+- [x] Phase 7: parity-complete (11/11 ROMs: Zyklen+PNG+WAV-Bytes; 8 Trace-Logs byte-identisch) + Release (musl-static Tarball, Perf 16–23 % schneller als C++ -O3)
 
 ## `gba-cli` — Headless-Treiber (Phase 6a)
 

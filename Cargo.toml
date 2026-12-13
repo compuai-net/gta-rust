@@ -6,3 +6,13 @@ members = ["crates/gba-core", "crates/gba-tests", "crates/gta-log", "crates/gba-
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+# Phase 7: tune the release profile to match (ideally beat) the C++ -O3 build.
+# C++ reference is CMake Release (-O3 -DNDEBUG); measured medians showed the
+# default Rust release (lto=false, codegen-units=16) ~2-9% behind on the
+# heaviest ROMs. Fat LTO + single codegen unit closes the gap.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

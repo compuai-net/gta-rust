@@ -271,3 +271,33 @@ C++-Repo einrichten.
 * Test-Seam `--inject-key SC,...`: synthetische SDL_KEYDOWNs durch die echte Event-Queue -- beweist den FFI-Event-Pfad headless (was `--press` umgeht).
 * Verifikation (`scripts/gui-verify.sh`, alle OK): GUI==CLI AE=0 (scroll 120); `--press A` und `--inject-key 29` -> srgb(255,0,0), untereinander AE=0; **Zyklus-Paritaet gegen die C++-GUI byte-identisch** (600 Frames: cycles=168538077); F4-Savestate-Roundtrip OK; Audio-Geraet-Pfad (SDL_AUDIODRIVER=dummy, --audio on): callbacks/samples/underruns plausibel.
 * Suite 82/82, clippy 0, fmt sauber.
+
+### Phase 7 -- Golden-Parity-Sweep, Perf, Release -- FERTIG (2026-12-13)
+
+* **Golden-Sweep 11/11 ROMs** (dummy, scroll, mode3, mode4, winfx, affine,
+  timerscroll, dma3stream, keys, psg, fifo_stress): Zyklus-Totale exakt wie
+  das C++-CLI, PNG-Pixel identisch (Dekodierung beider Seiten), **WAV-Bytes
+  byte-identisch**. Keys/psg/fifo_stress als neue ROMs nach
+  `gba-tests/data` + Goldens (PNG/WAV) nach `crates/gba-cli/golden`.
+* **Trace-Bytes**: alle 8 Traces < 1 MB eingecheckt und byte-verglichen
+  (dummy 239 B, psg, winfx, keys, scroll, timerscroll, mode4, mode3 1.1 MB).
+  Die drei Riesen (fifo_stress 4.3 MB, dma3stream 11 MB, affine 23 MB) bleiben
+  outside git -- deren ROMs sind ueber Zyklus+PNG+WAV abgedeckt.
+* **Perf**: `[profile.release] opt-level=3, lto="fat", codegen-units=1`
+  (C++-Referenz ist CMake Release = -O3). Median aus 5 Laeufen, 60 Frames:
+  scroll 2.732 vs 3.245 ms/frame (-16 %), mode3 2.084 vs 2.707 (-23 %),
+  dma3stream 3.333 vs 4.307 (-23 %), affine 2.616 vs 3.383 (-23 %).
+  Ziel "Rust >= equal oder besser" erfuellt (16--23 % schneller).
+  Vorher (Default-Profil, lto=false, codegen-units=16) war Rust 2--9 %
+  langsamer -- LTO + 1 Codegen-Unit hat den Gap komplett geschlossen.
+* **Release-Artefakt**: `x86_64-unknown-linux-musl` static-pie (kein INTERP,
+  keine NEEDED -- truly static wie das C++-Release-Tarball):
+  `gba_cli` 631 KB (stripped), `gba_gui` 2.39 MB (stripped, static
+  libSDL2.a 2.32.8). Tarball: `/workspace/releases/gta-rust-linux-x86_64.tar.gz`
+  (1.44 MB, bin/ + README.txt). Standalone-Smoke aus entpacktem Tarball:
+  CLI-Zyklen exakt (2 808 961 scroll / 2 808 960 dummy), WAV-Bytes == Golden,
+  GUI headless (SDL dummy): AE=0 vs CLI, cycles=33 707 616 (120 Frames exakt),
+  pumped=96000, ~2.66 ms/frame.
+* Windows-MinGW- und Android-Artefakte: bewusst zurueckgestellt (optional in
+  Phase 7; Linux-Paritaet ist der Nachweis, der Kern ist plattformneutral).
+* Suite 82/82, clippy 0, fmt sauber.
