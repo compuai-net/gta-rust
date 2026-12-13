@@ -31,6 +31,10 @@ impl Cpu {
     pub fn svc_call<B: MemBus>(&mut self, num: u8, bus: &mut B) {
         match num {
             0x06 => self.svc_div(),
+            0x07 => self.svc_div_arm(),
+            0x08 => self.svc_sqrt(),
+            0x09 => self.svc_arc_tan(),
+            0x0A => self.svc_arc_tan2(),
             0x0B => self.svc_cpu_set(bus),
             0x0C => self.svc_cpu_fast_set(bus),
             0x0D => self.svc_get_bios_checksum(),
@@ -541,6 +545,157 @@ impl Cpu {
         self.r[1] = dp;
     }
 
+
+    // ------------------------------------------------------------------
+    // SWI 0x07 -- DivArm
+    // ------------------------------------------------------------------
+    /// Div with the operands exchanged (emibios `div.s` `swi_DivArm`:
+    /// `mov r3,r1 / mov r1,r0 / mov r0,r3`, then falls through to Div).
+    /// Entry r0 = Divisor, r1 = Number; result registers identical to
+    /// SWI 0x06 (r0 = quotient, r1 = remainder, r3 = |quotient|). The
+    /// b == 0 "registers unchanged" simplification of `svc_div` applies.
+    pub fn svc_div_arm(&mut self) {
+        let (num, den) = (self.r[1], self.r[0]); // DivArm swaps relative to Div
+        self.r[0] = num;
+        self.r[1] = den;
+        self.svc_div();
+    }
+
+    // ------------------------------------------------------------------
+    // SWI 0x08 -- Sqrt
+    // ------------------------------------------------------------------
+    /// floor(sqrt(r0)) over unsigned 32-bit inputs (emibios `sqrt.s`
+    /// Newton iteration). The Zig Sqrt contract pins r0 only ("Only r0 is
+    /// a defined output, so r1 and r3 are left as scratch"); the n == 0
+    /// path is deterministic in emibios (r0 = 0, r1 = 0, r3 = 1) and is
+    /// reproduced here as well.
+    pub fn svc_sqrt(&mut self) {
+        let n = self.r[0];
+        if n == 0 {
+            self.r[0] = 0;
+            self.r[1] = 0;
+            self.r[3] = 1;
+            return;
+        }
+        self.r[0] = isqrt_u32(n);
+    }
+
+    // ------------------------------------------------------------------
+    // SWI 0x09 -- ArcTan
+    // ------------------------------------------------------------------
+    /// Signed angle of a Q1.14 ratio (emibios `arc_tan.s`): degree-7
+    /// polynomial in a = -((x*x) asr 14), evaluated in Horner form, then
+    /// multiplied by x and shifted >> 16. Every step is 32-bit wrapping
+    /// with arithmetic shifts, so the port is exact -- including the
+    /// out-of-domain breakpoints past |x| > 0x4000. r0 = angle, r1 = a
+    /// and r3 = the final Horner accumulator b as residues (emibios
+    /// contract); r2 preserved.
+    pub fn svc_arc_tan(&mut self) {
+        let x = self.r[0] as i32;
+        let (angle, a, b) = arctan_poly(x);
+        self.r[0] = angle as u32;
+        self.r[1] = a as u32;
+        self.r[3] = b as u32;
+    }
+
+    // ------------------------------------------------------------------
+    // SWI 0x0A -- ArcTan2
+    // ------------------------------------------------------------------
+    /// Full-circle angle of (X, Y) (emibios `arc_tan2.s`): octant
+    /// decomposition on top of `arctan_poly`. r0 = angle (0..0xffff; the
+    /// X>0 & Y<0 octant returns exactly 0x10000 when t == 0, unmasked),
+    /// r3 = 0x170 residue on every path. Per the Zig ArcTan2 contract
+    /// only r0 is a defined output; r1/r2 are scratch.
+    ///
+    /// Octant rules (emibios `arc_tan2.s` header):
+    ///   Y == 0 : r0 = X<0 ? 0x8000 : 0          (+X / -X axis, origin)
+    ///   X == 0 : r0 = Y<0 ? 0xc000 : 0x4000     (+Y / -Y axis)
+    ///   |X|>|Y| (shallow): t = (Y<<14)/X, r0 = ArcTan(t) + {X<0: 0x8000,
+    ///                                          X>0 & Y<0: 0x10000}
+    ///   else    (steep)  : t = (X<<14)/Y, r0 = (Y<0 ? 0xc000 : 0x4000)
+    ///                                          - ArcTan(t)
+    /// The |X| vs |Y| compare is on the overflow-abs values (|INT_MIN| =
+    /// 0x8000_0000); the exact |X|==|Y| diagonal is shallow except when
+    /// both are negative (then steep). The ratio divide truncates toward
+    /// zero (Rust `wrapping_div`, INT_MIN/-1 wraps like the sentinel
+    /// hardware divide).
+    pub fn svc_arc_tan2(&mut self) {
+        let x = self.r[0] as i32;
+        let y = self.r[1] as i32;
+        let angle: i32 = if y == 0 {
+            if x < 0 { 0x8000 } else { 0 }
+        } else if x == 0 {
+            if y < 0 { 0xc000 } else { 0x4000 }
+        } else {
+            let xa = x.unsigned_abs();
+            let ya = y.unsigned_abs();
+            let shallow = if xa > ya {
+                true
+            } else if xa < ya {
+                false
+            } else {
+                // diagonal: steep only when both operands are negative
+                !((x < 0) && (y < 0))
+            };
+            if shallow {
+                let t = y.wrapping_shl(14).wrapping_div(x);
+                let (a, _, _) = arctan_poly(t);
+                if x < 0 {
+                    a.wrapping_add(0x8000)
+                } else if y < 0 {
+                    a.wrapping_add(0x10000)
+                } else {
+                    a
+                }
+            } else {
+                let t = x.wrapping_shl(14).wrapping_div(y);
+                let (a, _, _) = arctan_poly(t);
+                let base: i32 = if y < 0 { 0xc000 } else { 0x4000 };
+                base.wrapping_sub(a)
+            }
+        };
+        self.r[0] = angle as u32;
+        self.r[3] = 0x170;
+    }
 }
+
+/// Exact floor(sqrt(n)) for u32 -- bit-by-bit restoring square root, the
+/// same algorithm the emibios Zig Sqrt suite uses as its reference.
+fn isqrt_u32(n: u32) -> u32 {
+    let mut root: u32 = 0;
+    let mut rem: u32 = n;
+    let mut bit: u32 = 1 << 30;
+    while bit > rem {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if rem >= root.wrapping_add(bit) {
+            rem = rem.wrapping_sub(root.wrapping_add(bit));
+            root = (root >> 1).wrapping_add(bit);
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    root
+}
+
+/// emibios `arc_tan.s` polynomial: returns (angle, a, b) where
+///   a     = -((x*x) asr 14)                       (wrapping)
+///   b     = Horner(a; 0xa9, 0x390, 0x91c, 0xfb6, 0x16aa, 0x2081,
+///                   0x3651, 0xa2f9),  b = ((a*b) asr 14) + c per step
+///   angle = (b*x) asr 16                          (wrapping)
+/// All products wrap at 32 bits; all shifts are arithmetic (signed).
+fn arctan_poly(x: i32) -> (i32, i32, i32) {
+    let xx = x.wrapping_mul(x);
+    let a = (xx >> 14).wrapping_neg();
+    let mut b: i32 = 0xa9;
+    for &c in &[0x390, 0x91c, 0xfb6, 0x16aa, 0x2081, 0x3651, 0xa2f9] {
+        b = (a.wrapping_mul(b) >> 14).wrapping_add(c);
+    }
+    let angle = b.wrapping_mul(x) >> 16;
+    (angle, a, b)
+}
+
 
 
