@@ -18,6 +18,17 @@
 //! = MOV PC,LR branches (STM32F103C8/Cortex-M3 serial trace, naken_asm#76).
 //! Expected values are hand-derived from those sources, NOT from this
 //! emulator's decoder.
+//!
+//! T-bit rule (ARMv4T): Thumb `MOV PC, Rm` branches to Rm & ~1 but does NOT
+//! take the T bit from bit0 -- only BX/BLX/LDR{PC}/POP{PC} switch state.
+//! Evidence: (a) mGBA isa-thumb.c MOV3 -> ThumbWritePC masks r0 & ~1 with no
+//! mode change (the only emulator booting Castlevania HoD EU); (b) that ROM's
+//! scene dispatch 0x08000530 `mov pc, r0` targets an ALWAYS-EVEN table
+//! address (index*4 + base) -- a T-switch on even targets would decode the
+//! THUMB bl-stubs (0xF001..) as ARM and black-screen the game on real
+//! hardware too. An earlier revision of this file asserted the ARMv7/GBATEK
+//! Bit0 convention (even -> ARM); that was decoder-mirrored, not spec-gold,
+//! and is superseded by (a)+(b).
 
 use gba_core::cpu::Cpu;
 use gba_tests::{TestBus, EWRAM_BASE};
@@ -62,20 +73,25 @@ fn mov_pc_lr_odd_target_returns_to_thumb() {
 #[test]
 fn mov_pc_r4_odd_target_branches() {
     // 0x46A7 = mov pc, r4 (Rm=4 via bits[5:3]=100, bit6=0; Rd=15 via bit7).
-    // Same Bit0 convention as BX: target = Rm & ~1, T = Rm[0].
+    // ARMv4T: target = Rm & ~1; the T bit is NOT taken from Rm[0] (stays
+    // Thumb -- already true here, so the branch is indistinguishable from
+    // the old Bit0 rule for odd targets; the even-target case below is the
+    // one that discriminates).
     let cpu = run_steps(&[0x46A7], 1, 0, 0x0200_0125);
     assert_eq!(cpu.r[15], 0x0200_0124 + 8);
     assert!(cpu.thumb);
 }
 
 #[test]
-fn mov_pc_even_target_switches_to_arm() {
-    // BX-like convention (ARMv7/GBATEK Bit0): even target -> ARM state.
-    // Mirrors the BX/BLX LR convention implemented for Crash Bandicoot
-    // (ACQP): bit0 selects the target instruction set.
+fn mov_pc_even_target_stays_in_thumb() {
+    // ARMv4T Thumb MOV-PC does NOT switch state on an even target (see the
+    // T-bit rule in the module header). This is the discriminating case:
+    // pre-fix (T = bit0, ARMv7/GBATEK convention) an even target flipped to
+    // ARM and black-screened Castlevania HoD (EU)'s always-even scene
+    // dispatch; mGBA (ThumbWritePC) and real hardware stay in Thumb.
     let cpu = run_steps(&[MOV_PC_LR], 1, 0x0200_0124, 0);
-    assert_eq!(cpu.r[15], 0x0200_0124 + 8);
-    assert!(!cpu.thumb, "even target must switch to ARM (BX-like)");
+    assert_eq!(cpu.r[15], 0x0200_0124 + 8, "even target masks to itself");
+    assert!(cpu.thumb, "even target must STAY in Thumb (ARMv4T MOV-PC)");
 }
 
 #[test]

@@ -1229,29 +1229,49 @@ impl Cpu {
                 let rm = ((hw >> 3) & 7) as usize + ((((hw >> 6) & 1) << 3) as usize);
                 let rd = (hw & 7) as usize + ((((hw >> 7) & 1) << 3) as usize);
                 if rd == 15 {
-                    // MOV PC, Rm -- BRANCH, BX-like per the Bit0 convention
-                    // (ARMv7/GBATEK): target = Rm & ~1, T = Rm bit0. GBATEK:
-                    // a sub-routine "may 'return' by MOV PC,R14" -- the
-                    // standard THUMB epilogue after `bl` (LR = (addr+4)|1,
-                    // bit0=1). The r[15] write used to be silently dropped
-                    // (step end overwrites r15 with next+8), so every epilogue
-                    // fell through: Castlevania: Harmony of Dissonance (EU)
-                    // looped F(0x080BDE68: push{lr}; bl 0x080BDDA0) -> stub
-                    // 0x080BDDA0 (mov pc,lr) fell into G -> G's epilogue
-                    // 0x080BDE66 (mov pc,lr) fell back into F forever
-                    // (cast.trace: 518k lines of the same stores in 10 frames).
+                    // MOV PC, Rm -- BRANCH. target = Rm & ~1, but the T bit
+                    // is NOT taken from bit0: ARMv4T Thumb MOV-PC stays in
+                    // Thumb state (only BX/BLX/LDR{PC}/POP{PC} switch). The
+                    // branch itself matters: the r[15] write used to be
+                    // silently dropped (step end overwrites r15 with
+                    // next+8), so every epilogue fell through -- GBATEK: a
+                    // sub-routine "may 'return' by MOV PC,R14" (standard
+                    // THUMB epilogue after `bl`, LR = (addr+4)|1).
+                    //
+                    // T-switch removal: Castlevania HoD (EU) computes its
+                    // scene-dispatch target as index*4 + base -- ALWAYS EVEN
+                    // -- then branches via `mov pc, r0` @0x08000530. Taking
+                    // T from bit0 flipped to ARM on the even target and
+                    // decoded the THUMB bl-stubs (0xF001..) as ARM words ->
+                    // runaway through the thunk table @0x0800053C -> black
+                    // screen (C++ reference emulator: same, PNG mean=0).
+                    // mGBA (only emulator booting the ROM) keeps Thumb:
+                    // isa-thumb.c MOV3 -> ThumbWritePC masks r0&~1 with no
+                    // mode change. Epilogues stay correct: LR=(addr+4)|1 is
+                    // odd, target=(addr+4), already Thumb.
                     let v = self.r[rm];
                     next = v & !1u32;
-                    self.thumb = v & 1 != 0;
                     cost = 2; // branch, same cost class as BX
                 } else {
                     self.r[rd] = self.r[rm];
                 }
             } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 == 0 {
-                // BX: switch instruction set; target = Rm & ~1, T = Rm bit0
+                // BX: switch instruction set; target = Rm & ~1, T = Rm bit0.
+                // PC operand: r[15] follows the ARM-convention fetch+8, but
+                // hardware reads PC as addr+4 in Thumb state (= pc_base).
+                // `bx pc` (0x4778) is a linker interworking trampoline
+                // (Thumb bl -> bx pc -> ARM b veneer -> real body):
+                // Castlevania HoD (EU) @0x080c379c branched to r15 = addr+8
+                // = 0x080c37a4, skipping the `b 0x080174ac` veneer at
+                // 0x080c37a0, slid through a pointer table as ARM (cond=EQ
+                // garbage words) until a `pop` loaded a garbage sp at
+                // 0x080c38fc -> UNMAP 0x07433f30, LCD never came on
+                // (frozen/blank screen). ARMv4T B1.2.2: Thumb PC reads
+                // as current address + 4.
                 let rm = ((hw >> 3) & 0xF) as usize;
-                let target = self.r[rm] & !1u32;
-                self.thumb = self.r[rm] & 1 != 0;
+                let rmv = if rm == 15 { pc_base } else { self.r[rm] };
+                let target = rmv & !1u32;
+                self.thumb = rmv & 1 != 0;
                 next = target;
                 cost = 2;
             } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 != 0 {
@@ -1262,8 +1282,10 @@ impl Cpu {
                 // Crash Bandicoot (ACQP): ohne ihn fiel der Trampoline in ARM.
                 let rm = ((hw >> 3) & 0xF) as usize;
                 self.r[14] = addr.wrapping_add(2) | 1;
-                let target = self.r[rm] & !1u32;
-                self.thumb = self.r[rm] & 1 != 0;
+                // PC operand reads addr+4 in Thumb state (see BX arm)
+                let rmv = if rm == 15 { pc_base } else { self.r[rm] };
+                let target = rmv & !1u32;
+                self.thumb = rmv & 1 != 0;
                 next = target;
                 cost = 2;
             } else {
@@ -2037,6 +2059,99 @@ mod tests {
         thumb_pc(&mut cpu, 0x0300_404E);
         cpu.step_thumb(&mut bus);
         assert_eq!(cpu.r[4], 0x0300_4050);
+    }
+
+    #[test]
+    fn thumb_bx_pc_uses_thumb_pc_read() {
+        // ARMv4T: in Thumb state the PC operand reads as addr + 4 (pc_base)
+        // while r[15] keeps the ARM-convention fetch+8. `bx pc` (0x4778) is
+        // the interworking trampoline of Castlevania HoD (EU) @0x080c379c:
+        // pre-fix it branched to r15 = addr+8 = 0x080c37a4, skipping the
+        // ARM `b 0x080174ac` veneer at 0x080c37a0, slid through the pointer
+        // table as ARM and halted on a garbage `pop` (frozen screen).
+        // Goldens spec-derived (ARMv4T B1.2.2: Thumb PC = addr + 4), never
+        // decoder-derived.
+        //
+        // Golden 1 -- the exact Castlevania word: even addr+4 -> T = 0 ->
+        // ARM state; next = addr+4 (NOT the buggy addr+8).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x080c_379c, 0x4778); // bx pc
+        thumb_pc(&mut cpu, 0x080c_379c); // r[15] = addr + 8 (step_thumb model)
+        let cost = cpu.step_thumb(&mut bus);
+        assert_eq!(cost, 2);
+        assert!(!cpu.thumb, "T = (addr+4) & 1 = 0 -> ARM");
+        assert_eq!(cpu.r[15], 0x080c_37a0 + 8); // next = addr + 4
+
+        // Golden 2 -- odd addr+4: T = 1 -> stays Thumb, target masked.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_0001, 0x4778); // bx pc at odd address
+        thumb_pc(&mut cpu, 0x0800_0001);
+        cpu.step_thumb(&mut bus);
+        assert!(cpu.thumb, "T = (addr+4) & 1 = 1 -> Thumb");
+        assert_eq!(cpu.r[15], 0x0800_0004 + 8); // next = (addr+4) & ~1
+
+        // Golden 3 -- bx r3 (non-PC operand) reads r[3] raw, unaffected.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_0000, 0x4718); // bx r3
+        thumb_pc(&mut cpu, 0x0800_0000);
+        cpu.r[3] = 0x0200_0001; // IWRAM target, Thumb bit set
+        cpu.step_thumb(&mut bus);
+        assert!(cpu.thumb);
+        assert_eq!(cpu.r[15], 0x0200_0000 + 8);
+    }
+
+    #[test]
+    fn thumb_mov_pc_stays_in_thumb_state() {
+        // ARMv4T Thumb `MOV PC, Rm` (0x46xx, rd=15) branches to Rm & ~1 but
+        // does NOT take the T bit from bit0 -- state switching happens only
+        // via BX/BLX/LDR{PC}/POP{PC}. Goldens: ARMv4T Thumb MOV (register)
+        // semantics, corroborated independently by mGBA (isa-thumb.c MOV3 ->
+        // ThumbWritePC masks r0 & ~1 with no mode change) -- the only
+        // emulator booting Castlevania HoD (EU), whose scene dispatch
+        // 0x08000530 `mov pc, r0` targets an ALWAYS-EVEN table address.
+        // Pre-fix (T = bit0): even target flipped to ARM, the THUMB bl-stubs
+        // (0xF001..) decoded as ARM words -> runaway -> black screen.
+        //
+        // Golden 1 -- the exact Castlevania word 0x4687 (mov pc, r0) with an
+        // EVEN r0: stays Thumb (pre-fix: !cpu.thumb -> ARM runaway).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_0530, 0x4687); // mov pc, r0
+        thumb_pc(&mut cpu, 0x0800_0530);
+        cpu.thumb = true; // Thumb state (helper only seeds r[15])
+        cpu.r[0] = 0x0800_05ce; // even dispatch target
+        let cost = cpu.step_thumb(&mut bus);
+        assert_eq!(cost, 2);
+        assert!(cpu.thumb, "Thumb MOV-PC must NOT switch to ARM on even target");
+        assert_eq!(cpu.r[15], 0x0800_05ce + 8); // next = r0 & ~1
+
+        // Golden 2 -- standard THUMB epilogue `mov pc, lr` (0x46F7, rm=r14):
+        // LR = (addr+4)|1 (odd) -> target = addr+4, stays Thumb. Removing
+        // the T-switch must not break returns.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_1000, 0x46f7); // mov pc, r14
+        thumb_pc(&mut cpu, 0x0800_1000);
+        cpu.thumb = true;
+        cpu.r[14] = 0x0800_1005; // LR from `bl` = (addr+4)|1
+        cpu.step_thumb(&mut bus);
+        assert!(cpu.thumb, "epilogue stays Thumb");
+        assert_eq!(cpu.r[15], 0x0800_1004 + 8); // next = lr & ~1
+
+        // Golden 3 -- ODD r0: target masked, still Thumb (no state change
+        // either way; pins the & ~1 masking).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_0000, 0x4687);
+        thumb_pc(&mut cpu, 0x0800_0000);
+        cpu.thumb = true;
+        cpu.r[0] = 0x0800_05cf; // odd
+        cpu.step_thumb(&mut bus);
+        assert!(cpu.thumb);
+        assert_eq!(cpu.r[15], 0x0800_05ce + 8);
     }
 
     #[test]
