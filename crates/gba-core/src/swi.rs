@@ -39,6 +39,8 @@ impl Cpu {
             0x18 => self.svc_diff16(bus),
             0x14 => self.svc_rl_uncomp_wram(bus),
             0x15 => self.svc_rl_uncomp_vram(bus),
+            0x11 => self.svc_lz77_uncomp_wram(bus),
+            0x12 => self.svc_lz77_uncomp_vram(bus),
             _ => {} // unimplemented SWI: no-op
         }
     }
@@ -359,6 +361,124 @@ impl Cpu {
         self.r[1] = dst.wrapping_add(pairs as u32 * 2);
         self.r[3] = 0x170;
     }
+
+    // ------------------------------------------------------------------
+    // SWI 0x11 / 0x12 -- LZ77UnComp (WRAM / VRAM)
+    // ------------------------------------------------------------------
+    /// Shared type-1 LZ77 decoder (mirrors emibios `decompression/lz77.s`).
+    /// The header is a 32-bit word: bits 8-31 = decompressed size, then a run
+    /// of flag bytes each covering up to 8 blocks, MSB first. Flag bit 0 =
+    /// literal (copy one source byte through); flag bit 1 = a two-byte
+    /// back-reference b0,b1 with len = (b0>>4)+3 and disp = ((b0&0xf)<<8)|b1,
+    /// copying `len` bytes from (dst - disp - 1) one byte at a time, so disp=0
+    /// repeats the previous byte (RLE). Decodes into a fresh vector; a
+    /// back-reference reads bytes it has already produced, so overlapping/RLE
+    /// runs are reproduced exactly. `remaining` is decremented once per
+    /// back-reference (not per copied byte), matching the BIOS counter; the
+    /// copy loop always runs its full `len`, so a final back-reference may
+    /// overshoot `size` (the Zig `final match overshoot` case relies on this).
+    /// Returns the decoded bytes plus the stream bytes consumed (header excluded).
+    fn lz77_decode<B: MemBus>(bus: &mut B, src: u32, size: u32, pc: u32) -> (Vec<u8>, u32) {
+        let mut out: Vec<u8> = Vec::new();
+        let mut sp = src.wrapping_add(4);
+        let mut remaining: i32 = size as i32;
+        let mut flag = bus.read8(sp, pc, false);
+        sp = sp.wrapping_add(1);
+        let mut bit = 0x80u8;
+        while remaining > 0 {
+            if flag & bit != 0 {
+                // back-reference: b0 carries len and the high disp nibble,
+                // b1 the low disp byte (read b0 twice in the BIOS for fixed
+                // source-read timing; semantically one read).
+                let b0 = bus.read8(sp, pc, false);
+                sp = sp.wrapping_add(1);
+                let b1 = bus.read8(sp, pc, false);
+                sp = sp.wrapping_add(1);
+                let len = ((b0 >> 4) as i32) + 3;
+                let disp = (((b0 & 0x0f) as u32) << 8) | (b1 as u32);
+                // Source is (out.len() - disp - 1). Copy len bytes one at a
+                // time, reading each byte before pushing it so an overlapping
+                // / RLE run (small disp) sees the bytes just produced.
+                let src_base = out.len() as i64 - disp as i64 - 1;
+                for i in 0..len {
+                    let idx = src_base + i as i64;
+                    let b = if idx >= 0 && (idx as usize) < out.len() {
+                        out[idx as usize]
+                    } else {
+                        0 // degenerate back-reference past the start (malformed)
+                    };
+                    out.push(b);
+                }
+                remaining -= len;
+            } else {
+                // literal: one source byte copied through
+                let b = bus.read8(sp, pc, false);
+                sp = sp.wrapping_add(1);
+                out.push(b);
+                remaining -= 1;
+            }
+            bit >>= 1;
+            if bit == 0 {
+                // eight blocks consumed: load the next flag byte
+                flag = bus.read8(sp, pc, false);
+                sp = sp.wrapping_add(1);
+                bit = 0x80;
+            }
+        }
+        (out, sp.wrapping_sub(src.wrapping_add(4)))
+    }
+
+    /// SWI 0x11 LZ77UnCompReadNormalWrite8bit (WRAM): LZ77, byte writes.
+    /// r0 = src+4 + bytes consumed, r1 = dst + bytes written, r3 = 0x170,
+    /// r2 preserved. size 0 / BIOS-region source -> nothing written.
+    pub fn svc_lz77_uncomp_wram<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
+        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+            self.r[0] = src.wrapping_add(4);
+            self.r[3] = 0x170;
+            return;
+        }
+        let (out, consumed) = Self::lz77_decode(bus, src, size, self.r[15]);
+        for (i, &b) in out.iter().enumerate() {
+            bus.write8(dst.wrapping_add(i as u32), b, self.r[15]);
+        }
+        self.r[0] = src.wrapping_add(4).wrapping_add(consumed);
+        self.r[1] = dst.wrapping_add(out.len() as u32);
+        self.r[3] = 0x170;
+    }
+
+    /// SWI 0x12 LZ77UnCompReadNormalWrite16bit (VRAM): the same LZ77 stream as
+    /// 0x11, but the destination only takes 16-bit writes. Output is decoded
+    /// byte-granular then packed into halfwords (out[2j] | out[2j+1]<<8);
+    /// floor(len/2) halfwords are written (an odd trailing byte is not). This
+    /// is the corrected variant: the retail BIOS buffers the low byte of each
+    /// pair and reads back-reference sources straight from the destination, so
+    /// a disp=0 RLE run reads a stale (not-yet-written) low byte and decodes
+    /// to AB,00,00,00,... That bug is deliberately not reproduced here; for the
+    /// well-formed even-length fixtures the Zig suite uses (min_disp >= 2) the
+    /// two are observationally identical. r1 = dst + 2*floor(len/2), r3 = 0x170.
+    pub fn svc_lz77_uncomp_vram<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
+        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+            self.r[0] = src.wrapping_add(4);
+            self.r[3] = 0x170;
+            return;
+        }
+        let (out, consumed) = Self::lz77_decode(bus, src, size, self.r[15]);
+        let pairs = out.len() / 2;
+        for j in 0..pairs {
+            let hw = (out[2 * j] as u32) | ((out[2 * j + 1] as u32) << 8);
+            bus.write16(dst.wrapping_add(j as u32 * 2), hw as u16, self.r[15]);
+        }
+        self.r[0] = src.wrapping_add(4).wrapping_add(consumed);
+        self.r[1] = dst.wrapping_add(pairs as u32 * 2);
+        self.r[3] = 0x170;
+    }
+
 }
 
 

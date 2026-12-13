@@ -16,20 +16,20 @@ Der ROM ruft **genau** diese SWIs auf (Scan: 21 Services, 55 Call-Sites):
 | 0x08 | Sqrt | 1 | — | ❌ offen |
 | 0x09 | ArcTan | 1 | — | ❌ offen |
 | 0x0A | ArcTan2 | 1 | — | ❌ offen |
-| 0x0B | CpuSet | 4 | — | ❌ offen |
-| 0x0C | CpuFastSet | 3 | — | ❌ offen |
-| 0x0D | GetBiosChecksum | 1 | — | ❌ offen |
+| 0x0B | CpuSet | 4 | `swi.rs svc_cpu_set` | ✅ **implementiert**: `swi_mem_cpu.rs` (14 Tests) |
+| 0x0C | CpuFastSet | 3 | `swi.rs svc_cpu_fast_set` | ✅ **implementiert**: `swi_mem_cpu.rs` |
+| 0x0D | GetBiosChecksum | 1 | `swi.rs svc_get_bios_checksum` | ✅ **implementiert**: `swi_mem_cpu.rs` |
 | 0x0E | BgAffineSet | 2 | — | ❌ offen |
 | 0x0F | ObjAffineSet | 2 | — | ❌ offen |
 | 0x10 | BitUnPack | 9 | — | ❌ offen |
-| 0x11 | LZ77UnCompWram | 3 | — | ❌ offen |
-| 0x12 | LZ77UnCompVram | 5 | — | ❌ offen |
+| 0x11 | LZ77UnCompWram | 3 | `swi.rs svc_lz77_uncomp_wram` | ✅ **implementiert**: `swi_lz77_cpu.rs` (6 Tests) |
+| 0x12 | LZ77UnCompVram | 5 | `swi.rs svc_lz77_uncomp_vram` | ✅ **implementiert**: `swi_lz77_cpu.rs` |
 | 0x13 | HuffUnComp | 3 | — | ❌ offen |
-| 0x14 | RLUnCompWram | 3 | — | ❌ offen |
-| 0x15 | RLUnCompVram | 3 | — | ❌ offen |
-| 0x16 | Diff8bitUnFilterWram | 3 | — | ❌ offen |
-| 0x17 | Diff8bitUnFilterVram | 3 | — | ❌ offen |
-| 0x18 | Diff16bitUnFilter | 3 | — | ❌ offen |
+| 0x14 | RLUnCompWram | 3 | `swi.rs svc_rl_uncomp_wram` | ✅ **implementiert**: `swi_rl_cpu.rs` (5 Tests) |
+| 0x15 | RLUnCompVram | 3 | `swi.rs svc_rl_uncomp_vram` | ✅ **implementiert**: `swi_rl_cpu.rs` |
+| 0x16 | Diff8bitUnFilterWram | 3 | `swi.rs svc_diff8_wram` | ✅ **implementiert**: `swi_diff_cpu.rs` (5 Tests) |
+| 0x17 | Diff8bitUnFilterVram | 3 | `swi.rs svc_diff8_vram` | ✅ **implementiert**: `swi_diff_cpu.rs` |
+| 0x18 | Diff16bitUnFilter | 3 | `swi.rs svc_diff16` | ✅ **implementiert**: `swi_diff_cpu.rs` |
 | 0x19 | SoundBias | 1 | — | ❌ offen |
 | 0x1F | MidiKey2Freq | 1 | — | ❌ offen |
 
