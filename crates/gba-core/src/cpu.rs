@@ -1153,7 +1153,25 @@ impl Cpu {
                 // "r0 = r8" and zeroed r0 during RegisterRamReset.
                 let rm = ((hw >> 3) & 7) as usize + ((((hw >> 6) & 1) << 3) as usize);
                 let rd = (hw & 7) as usize + ((((hw >> 7) & 1) << 3) as usize);
-                self.r[rd] = self.r[rm];
+                if rd == 15 {
+                    // MOV PC, Rm -- BRANCH, BX-like per the Bit0 convention
+                    // (ARMv7/GBATEK): target = Rm & ~1, T = Rm bit0. GBATEK:
+                    // a sub-routine "may 'return' by MOV PC,R14" -- the
+                    // standard THUMB epilogue after `bl` (LR = (addr+4)|1,
+                    // bit0=1). The r[15] write used to be silently dropped
+                    // (step end overwrites r15 with next+8), so every epilogue
+                    // fell through: Castlevania: Harmony of Dissonance (EU)
+                    // looped F(0x080BDE68: push{lr}; bl 0x080BDDA0) -> stub
+                    // 0x080BDDA0 (mov pc,lr) fell into G -> G's epilogue
+                    // 0x080BDE66 (mov pc,lr) fell back into F forever
+                    // (cast.trace: 518k lines of the same stores in 10 frames).
+                    let v = self.r[rm];
+                    next = v & !1u32;
+                    self.thumb = v & 1 != 0;
+                    cost = 2; // branch, same cost class as BX
+                } else {
+                    self.r[rd] = self.r[rm];
+                }
             } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 == 0 {
                 // BX: switch instruction set; target = Rm & ~1, T = Rm bit0
                 let rm = ((hw >> 3) & 0xF) as usize;
