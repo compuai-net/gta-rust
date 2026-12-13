@@ -12,7 +12,7 @@
 use crate::cpu_cases_data::{CPU_CASES, NUM_CPU_CASES};
 use crate::cpu_thumb_cases_data::{CPU_THUMB_CASES, NUM_CPU_THUMB_CASES};
 use crate::testbus::{TestBus, EWRAM_BASE};
-use gba_core::bus::Bus;
+use gba_core::bus::MemBus;
 use gba_core::cpu::{Cpu, MODE_IRQ, MODE_USR};
 
 /// FNV-1a over bytes (same as the C++ harnesses' fnv1a).

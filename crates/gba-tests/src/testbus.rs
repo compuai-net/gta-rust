@@ -12,7 +12,7 @@
 //! Phase 3.2; until then this stub answers exactly what the C++ harnesses
 //! exercise and nothing more (unknown reads -> 0, unknown writes dropped).
 
-use gba_core::bus::Bus;
+use gba_core::bus::MemBus;
 
 pub const EWRAM_BASE: u32 = 0x0200_0000;
 const IE_ADDR: u32 = 0x0400_0200;
@@ -53,7 +53,7 @@ impl Default for TestBus {
     }
 }
 
-impl Bus for TestBus {
+impl MemBus for TestBus {
     fn read32(&mut self, addr: u32, _pc: u32, _trace: bool) -> u32 {
         if Self::in_ewram(addr) {
             let o = Self::ewram_offset(addr);

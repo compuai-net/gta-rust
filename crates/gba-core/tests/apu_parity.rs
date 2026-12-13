@@ -6,12 +6,12 @@
 use gba_core::apu::Apu;
 
 // Sound MMIO (GBATEK).
-const CNT_L: u32 = 0x4000_0080;
-const CNT_H: u32 = 0x4000_0082;
-const CNT_X: u32 = 0x4000_0084;
-const BIAS: u32 = 0x4000_0088;
-const FIFO_A: u32 = 0x4000_00A0;
-const FIFO_B: u32 = 0x4000_00A4;
+const CNT_L: u32 = 0x0400_0080;
+const CNT_H: u32 = 0x0400_0082;
+const CNT_X: u32 = 0x0400_0084;
+const BIAS: u32 = 0x0400_0088;
+const FIFO_A: u32 = 0x0400_00A0;
+const FIFO_B: u32 = 0x0400_00A4;
 
 // SOUNDCNT_H bits used by these tests.
 const H_A_VOL100: u16 = 0x0004; // bit 2
@@ -25,17 +25,17 @@ const H_B_TM1: u16 = 0x4000; // bit 14
 const H_B_RST: u16 = 0x8000; // bit 15
 
 // PSG channel registers.
-const CH1_L: u32 = 0x4000_0060;
-const CH1_H: u32 = 0x4000_0062;
-const CH1_X: u32 = 0x4000_0064;
-const CH2_L: u32 = 0x4000_0068;
-const CH2_X: u32 = 0x4000_006C;
-const CH3_L: u32 = 0x4000_0070;
-const CH3_H: u32 = 0x4000_0072;
-const CH3_X: u32 = 0x4000_0074;
-const CH4_L: u32 = 0x4000_0078;
-const CH4_X: u32 = 0x4000_007C;
-const WAVE0: u32 = 0x4000_0090;
+const CH1_L: u32 = 0x0400_0060;
+const CH1_H: u32 = 0x0400_0062;
+const CH1_X: u32 = 0x0400_0064;
+const CH2_L: u32 = 0x0400_0068;
+const CH2_X: u32 = 0x0400_006C;
+const CH3_L: u32 = 0x0400_0070;
+const CH3_H: u32 = 0x0400_0072;
+const CH3_X: u32 = 0x0400_0074;
+const CH4_L: u32 = 0x0400_0078;
+const CH4_X: u32 = 0x0400_007C;
+const WAVE0: u32 = 0x0400_0090;
 
 // Helpers mirroring the C++ Harness (Bus write16/read16 -> Apu on_write/on_read).
 fn w16(a: &mut Apu, addr: u32, v: u16) {
@@ -85,10 +85,10 @@ fn control_reg_echo() {
     assert_eq!(r16(&h, CNT_L), 0x1234, "SOUNDCNT_L echo");
     assert_eq!(r16(&h, CNT_H), 0x0A00, "SOUNDCNT_H echo");
     assert_eq!(r16(&h, CNT_X), 0x0080, "SOUNDCNT_X echo");
-    assert_eq!(r16(&h, BIAS), 0x0200, "SOUNDBIAS echo @ 0x4000088");
+    assert_eq!(r16(&h, BIAS), 0x0200, "SOUNDBIAS echo @ 0x04000088");
     assert!(h.master_enabled(), "SOUNDCNT_X bit7 enables the master");
-    w16(&mut h, 0x4000_0060, 0x00FF);
-    assert_eq!(r16(&h, 0x4000_0060), 0x00FF, "SOUND1CNT_L echo");
+    w16(&mut h, 0x0400_0060, 0x00FF);
+    assert_eq!(r16(&h, 0x0400_0060), 0x00FF, "SOUND1CNT_L echo");
     assert_eq!(r16(&h, FIFO_A), 0, "FIFO_A reads as 0 (WO)");
 }
 
@@ -284,12 +284,12 @@ fn master_off_resets_fifo() {
 fn master_off_resets_psg_regs() {
     let mut h = Apu::new();
     w16(&mut h, CNT_X, 0x0080);
-    w16(&mut h, 0x4000_0060, 0x00FF);
-    w16(&mut h, 0x4000_0064, 0xABCD);
-    assert_eq!(r16(&h, 0x4000_0060), 0x00FF, "PSG reg stored while on");
+    w16(&mut h, 0x0400_0060, 0x00FF);
+    w16(&mut h, 0x0400_0064, 0xABCD);
+    assert_eq!(r16(&h, 0x0400_0060), 0x00FF, "PSG reg stored while on");
     w16(&mut h, CNT_X, 0x0000);
-    assert_eq!(r16(&h, 0x4000_0060), 0, "master-off resets PSG regs (0x60)");
-    assert_eq!(r16(&h, 0x4000_0064), 0, "master-off resets PSG regs (0x64)");
+    assert_eq!(r16(&h, 0x0400_0060), 0, "master-off resets PSG regs (0x60)");
+    assert_eq!(r16(&h, 0x0400_0064), 0, "master-off resets PSG regs (0x64)");
 }
 
 #[test]

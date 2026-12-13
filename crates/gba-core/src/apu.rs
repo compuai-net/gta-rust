@@ -20,26 +20,26 @@ pub const MASTER_CLOCK: u32 = 16_777_216; // 16.78 MHz
 pub const SAMPLE_RATE: u32 = 48_000; // matches AudioRing
 
 // Sound MMIO window (GBATEK "Sound Control Registers").
-const K_SND_BASE: u32 = 0x4000_0060;
-const K_SND_END: u32 = 0x4000_00B0;
+const K_SND_BASE: u32 = 0x0400_0060;
+const K_SND_END: u32 = 0x0400_00B0;
 
-const SND1_CNT_L: u32 = 0x4000_0060; // ch1 sweep (NR10)
-const SND1_CNT_H: u32 = 0x4000_0062; // ch1 duty/len/env (NR11/NR12)
-const SND1_CNT_X: u32 = 0x4000_0064; // ch1 freq/ctrl  (NR13/NR14)
-const SND2_CNT_L: u32 = 0x4000_0068; // ch2 duty/len/env (NR21/NR22)
-const SND2_CNT_X: u32 = 0x4000_006C; // ch2 freq/ctrl  (NR23/NR24)
-const SND3_CNT_L: u32 = 0x4000_0070; // ch3 stop/wave select (NR30)
-const SND3_CNT_H: u32 = 0x4000_0072; // ch3 length/volume (NR31/NR32)
-const SND3_CNT_X: u32 = 0x4000_0074; // ch3 freq/ctrl  (NR33/NR34)
-const SND4_CNT_L: u32 = 0x4000_0078; // ch4 length/env (NR41/NR42)
-const SND4_CNT_H: u32 = 0x4000_007C; // ch4 freq/ctrl  (NR43/NR44)
-const SND_CNT_L: u32 = 0x4000_0080; // PSG master volume/stereo enable
-const SND_CNT_H: u32 = 0x4000_0082; // FIFO volume/enable/timer/reset
-const SND_CNT_X: u32 = 0x4000_0084; // master enable (bit 7) + ON flags
-const SND_BIAS: u32 = 0x4000_0088; // sound bias (GBATEK: 0x88)
-const WAVE_RAM: u32 = 0x4000_0090; // ch3 wave RAM (16 bytes)
-const FIFO_A: u32 = 0x4000_00A0;
-const FIFO_B: u32 = 0x4000_00A4;
+const SND1_CNT_L: u32 = 0x0400_0060; // ch1 sweep (NR10)
+const SND1_CNT_H: u32 = 0x0400_0062; // ch1 duty/len/env (NR11/NR12)
+const SND1_CNT_X: u32 = 0x0400_0064; // ch1 freq/ctrl  (NR13/NR14)
+const SND2_CNT_L: u32 = 0x0400_0068; // ch2 duty/len/env (NR21/NR22)
+const SND2_CNT_X: u32 = 0x0400_006C; // ch2 freq/ctrl  (NR23/NR24)
+const SND3_CNT_L: u32 = 0x0400_0070; // ch3 stop/wave select (NR30)
+const SND3_CNT_H: u32 = 0x0400_0072; // ch3 length/volume (NR31/NR32)
+const SND3_CNT_X: u32 = 0x0400_0074; // ch3 freq/ctrl  (NR33/NR34)
+const SND4_CNT_L: u32 = 0x0400_0078; // ch4 length/env (NR41/NR42)
+const SND4_CNT_H: u32 = 0x0400_007C; // ch4 freq/ctrl  (NR43/NR44)
+const SND_CNT_L: u32 = 0x0400_0080; // PSG master volume/stereo enable
+const SND_CNT_H: u32 = 0x0400_0082; // FIFO volume/enable/timer/reset
+const SND_CNT_X: u32 = 0x0400_0084; // master enable (bit 7) + ON flags
+const SND_BIAS: u32 = 0x0400_0088; // sound bias (GBATEK: 0x88)
+const WAVE_RAM: u32 = 0x0400_0090; // ch3 wave RAM (16 bytes)
+const FIFO_A: u32 = 0x0400_00A0;
+const FIFO_B: u32 = 0x0400_00A4;
 
 /// 32-byte sound FIFO (GBATEK: capacity 8 x 32bit), signed 8-bit samples.
 #[derive(Clone, Copy, Default)]
@@ -350,7 +350,7 @@ impl Apu {
         Self::default()
     }
 
-    /// MMIO write. Bus routes 0x4000060-0x40000AF here, incl. the CH3 wave
+    /// MMIO write. Bus routes 0x04000060-0x040000AF here, incl. the CH3 wave
     /// RAM window 0x90-0x9F.
     pub fn on_write(&mut self, a: u32, val: u32, size: u8) {
         gtrace!(

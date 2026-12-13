@@ -2,7 +2,7 @@
 //!
 //! Module layout mirrors the C++ reference (Parallel-Orakel):
 //!   cpu      -> ARM7TDMI/THUMB, registers, IRQ dispatch      (src/core/cpu.{hpp,cpp})
-//!   mmu      -> address decode, waitstates, BIOS mapping     (src/core/mmu.cpp)
+//!   mmio     -> table-driven MMIO registry (97 GBATEK regs)  (src/core/mmio.{hpp,cpp})
 //!   bus      -> IO register registry + live routing          (src/core/bus.cpp)
 //!   ppu      -> display modes 0-5, OBJ tiles, window/fade    (src/core/ppu.cpp)
 //!   apu      -> 4-channel PSG + mixer (48 kHz)               (src/core/apu.cpp)   [PILOT MODULE]
@@ -19,7 +19,7 @@ pub mod bus;
 pub mod cart;
 pub mod cpu;
 pub mod dma;
-pub mod mmu;
+pub mod mmio;
 pub mod ppu;
 pub mod savestate;
 pub mod timers;

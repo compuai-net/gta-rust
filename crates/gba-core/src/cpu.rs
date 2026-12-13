@@ -20,7 +20,7 @@
 //! discriminators, Thumb DP flag details, BL imm11-only decode, LSR/ASR
 //! imm5==0 behaviour.
 //!
-//! The Bus is passed as `&mut B where B: Bus` to every method that touches
+//! The Bus is passed as `&mut B where B: MemBus` to every method that touches
 //! memory (the C++ `Bus*` member becomes an explicit parameter -- no lifetimes,
 //! no raw pointers; Machine/Bus wiring happens in Phase 3.2/3.3).
 //!
@@ -28,7 +28,7 @@
 //! C++ Cpu::saveState/loadState live in savestate.cpp and need the Writer/Reader
 //! types from savestate.hpp.
 
-use crate::bus::Bus;
+use crate::bus::MemBus;
 
 // ---------------- processor mode constants (Cpu enum in cpu.hpp) -----------
 pub const MODE_USR: u32 = 0x10;
@@ -223,7 +223,7 @@ impl Cpu {
         self.ei_pending = true;
     }
 
-    pub fn di<B: Bus>(&mut self, bus: &mut B) {
+    pub fn di<B: MemBus>(&mut self, bus: &mut B) {
         self.ei_pending = false;
         self.ime = false;
         // Mirror the disable into the IME register so the per-boundary sync in
@@ -236,7 +236,7 @@ impl Cpu {
     /// was taken. Requires ime && !(cpsr.I). IE/IF read from MMIO
     /// (0x04000200 / 0x04000202, GBATEK). All IRQ bits share vector 0x18.
     /// LR_irq = (not-yet-executed addr)+4.
-    pub fn poll_irq<B: Bus>(&mut self, bus: &mut B) -> bool {
+    pub fn poll_irq<B: MemBus>(&mut self, bus: &mut B) -> bool {
         if !self.ime {
             return false;
         }
@@ -338,7 +338,7 @@ impl Cpu {
     /// ei() does not raise IME until AFTER this boundary's poll.
     ///
     /// Returns cycles consumed by this instruction.
-    pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
+    pub fn step<B: MemBus>(&mut self, bus: &mut B) -> u32 {
         // On the GBA, IME is a pure MMIO register (0x04000208) -- there is no
         // EI/DI instruction. Sync it first so a game's register write takes
         // effect at the very next boundary's poll; the ei() test hook still
@@ -388,7 +388,7 @@ impl Cpu {
     }
 
     // ---------------- ARM-mode interpreter (Step 04 + SWI) ------------------
-    pub fn step_arm<B: Bus>(&mut self, bus: &mut B) -> u32 {
+    pub fn step_arm<B: MemBus>(&mut self, bus: &mut B) -> u32 {
         let addr = self.r[15].wrapping_sub(8);
         let w = bus.read32(addr, addr, false); // fetch, trace-bypassed
         let mut next = addr.wrapping_add(4);
@@ -875,7 +875,7 @@ impl Cpu {
     // ---------------- Thumb-mode interpreter (Step 05) ----------------------
     /// 16-bit ARMv4T Thumb only (the GBA has no Thumb-2). PC model: r[15] ==
     /// addr + 8, so the real Thumb PC (addr + 4) is r[15] - 4.
-    pub fn step_thumb<B: Bus>(&mut self, bus: &mut B) -> u32 {
+    pub fn step_thumb<B: MemBus>(&mut self, bus: &mut B) -> u32 {
         let addr = self.r[15].wrapping_sub(8); // address of this halfword
         let hw = bus.read16(addr, addr, false) as u32; // fetch, trace-bypassed
         let mut next = addr.wrapping_add(2);
