@@ -147,17 +147,54 @@ mutationssicher (positiver ASR-Fall + LSR-Fall unterscheiden den Fix vom No-Op-
 Bug; der emibios-Fall war `Div(Number>0, 0)`).
 
 **Verifikation** (`--bios`, 600 Frames = 168 537 600 Zyklen, Exit 0): Die ROM
-bootet bis ins Test-Menue — „TEST SUITES **231/665**", Suiten je `04/28`, kein
-Freeze. Reproduktion:
-`gba-cli --rom test_rom.gba --bios gba_bios.bin --frames 600 --png out.png`.
+bootet bis ins Test-Menü und `runAll()` schließt ab (Summary-Magic `UIOK`
+gelatcht bei Frame 314) — kein Freeze/Park mehr. Verlässliche Ergebnis-Zähler
+stehen in §6.3 (State-Read); der On-Screen-Menu-Text ist ein Render-Artefakt.
+Reproduktion: `gba-cli --rom test_rom.gba --bios gba_bios.bin --frames 600`.
 
-### 6.3 Paritaets-Gap No-BIOS vs. `--bios` (offen, Follow-up)
-Derselbe Lauf **ohne** `--bios` (native Services) zeigt **108/544**, Suiten je
-`05/17`. Die Fall-Zahl pro Suite (17 vs. 28) und die Gesamtsummen (544 vs. 665)
-unterscheiden sich damit zwischen dem nativen und dem echten-BIOS-Pfad.
-**Ursache noch nicht aufgeklärt** (vermutlich SWI-abhängige Fall-Enumerierung
-im ROM-Testgeruest) — kein ueberprueffter Befund, als Follow-up markiert.
-Reproduktion: `gba-cli --rom test_rom.gba --frames 600 --png out.png`.
+### 6.3 Suite-Parität: nativ vs. echtes BIOS (aufgeklärt)
+
+Der zuvor angenommene Gap („17 vs. 28 Fälle pro Suite", „544 vs. 665") war ein
+**Artefakt der ROM-Menü-Darstellung**: Das Menü rendert Platzhalter-Werte
+(Titel „231/665", Zeilen „04/28"), die nicht dem finalen `State` entsprechen.
+Ein direkter `State`/Summary-Read — das neue Diagnose-Tool
+`crates/gba-core/examples/swisuite.rs` (parst EWRAM `State` @0x02000000 +
+Summary @0x02026800, abgeglichen gegen das ROM-eigene `UIOK`-Summary-Wort) —
+liefert die verlässlichen Zahlen:
+
+| Pfad | Frames bis `runAll` fertig | Summary (pass/total) |
+|------|---------------------------|----------------------|
+| nativ (ohne BIOS) | 42 | **108/544** |
+| `--bios` (emibios) | 314 | **110/544** |
+
+Beide Pfade laufen **dieselben 32 Suiten** mit **dieselben Fall-Zahlen pro
+Suite** (Σn = 544, `n_cases` = 531). Die Pass-Zahlen pro Suite sind bei
+**29 von 32 Suiten identisch**; nur 3 MATH-Suiten weichen ab:
+
+| Suite (Typ) | nativ | `--bios` | Δ |
+|-------------|-------|----------|---|
+| BitUnPack (MATH) | 0/26 | 6/26 | BIOS +6 |
+| Arc (MATH) | 6/17 | 4/17 | nativ +2 |
+| Cpu (MATH) | 6/17 | 4/17 | nativ +2 |
+
+**Befunde:**
+- Der native SWI-Bridge ist für dieses ROM **verhaltensmäßig nahezu identisch**
+  zum echten emibios-BIOS (29/32 Suiten exakt gleich) — starker Paritäts-Beleg.
+  Der `svc_call`-Dispatch von HEAD deckt alle 21 SWIs des ROM-Scans ab
+  (0x06–0x1F); die „❌ offen"-Markierungen in §1 sind veraltet (siehe
+  Header-Hinweis + `docs/COVERAGE.md`).
+- Die geringe Gesamtpass-Rate (108–110/544) wird von den **14 REGIONS-Suiten
+  (323 Fälle, in beiden Pfaden 0)** dominiert: Das sind Zyklus-Genauigkeits-
+  Goldens (`GOLDEN_CYC`), die nicht zu unserem Zyklus-Modell passen — ein
+  Zyklus-Präzisions-Problem, kein SWI-Problem.
+- Die 3 abweichenden Suiten sind **Follow-up-Recherche** (nativ vs. emibios
+  Verhaltens-Äquivalenz; noch kein verifizierter Root-Cause). Dass nativ bei
+  Arc/Cpu *mehr* passt als das echte BIOS, legt nahe, dass die ROM-Erwartungen
+  dort tolerant/bereichs-basiert sind statt strikte emibios-Ausgabe — oder
+  ROM↔BIOS weichen in der Revision ab.
+
+Reproduktion: `swisuite test_rom.gba` (nativ) bzw.
+`swisuite test_rom.gba --bios emibios_gba_bios.bin`.
 
 ### 6.4 Test-Infra: `cart_save_media_parity` Stack-Overflow (dieser Chat)
 Beim Suite-Lauf ueberlief `cart_save_media_parity` den Test-Thread-Stack: auf
