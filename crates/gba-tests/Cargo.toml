@@ -6,5 +6,5 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[dev-dependencies]
+[dependencies]
 gba-core = { path = "../gba-core" }

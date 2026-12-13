@@ -1,1 +1,1683 @@
-//! TODO(phase): port from C++ reference. See MIGRATION.md for the phase plan.
+//! cpu.rs -- ARM7TDMI CPU state + ARM-mode and Thumb-mode interpreters.
+//!
+//! Rust rewrite of gba-emulator/src/core/cpu.{hpp,cpp} (Phase 3.1). Every
+//! integer operation, flag rule and cycle count mirrors the C++ reference 1:1
+//! (Parallel-Orakel): the gba-tests harness reproduces tests/golden/cpu_arm.txt
+//! and cpu_thumb.txt byte-exactly, FNV-1a checksum included.
+//!
+//! PC model: r[15] is maintained as (address of the instruction being
+//! executed) plus 8, matching ARM pipeline semantics. The interpreter fetches
+//! from r[15]-8, computes an explicit `next` fetch address for branches / PC
+//! writes, and on exit stores r[15] = next + 8. Instructions that read PC
+//! observe r[15].
+//! Thumb note: real Thumb PC = addr+4; here r[15] still == addr+8, so Thumb
+//! PC-relative operands use (r[15]-4) == addr+4.
+//!
+//! Encoding provenance (inherited from the C++ reference): ARM/Thumb encodings
+//! were derived with keystone-engine 0.9.2 + capstone 5.0.7 and cross-checked
+//! by round-trip disassembly. NOTHING here is verified against real ARM
+//! hardware -- keystone-derived: multiply field mapping, MRS/MSR/SWP "misc"
+//! discriminators, Thumb DP flag details, BL imm11-only decode, LSR/ASR
+//! imm5==0 behaviour.
+//!
+//! The Bus is passed as `&mut B where B: Bus` to every method that touches
+//! memory (the C++ `Bus*` member becomes an explicit parameter -- no lifetimes,
+//! no raw pointers; Machine/Bus wiring happens in Phase 3.2/3.3).
+//!
+//! Savestate (de)serialization lands with the Machine port (Phase 3.3): the
+//! C++ Cpu::saveState/loadState live in savestate.cpp and need the Writer/Reader
+//! types from savestate.hpp.
+
+use crate::bus::Bus;
+
+// ---------------- processor mode constants (Cpu enum in cpu.hpp) -----------
+pub const MODE_USR: u32 = 0x10;
+pub const MODE_FIQ: u32 = 0x11;
+pub const MODE_IRQ: u32 = 0x12;
+pub const MODE_SVC: u32 = 0x13;
+pub const MODE_ABT: u32 = 0x17;
+pub const MODE_UND: u32 = 0x1B;
+
+/// Trace hook: (pc, raw word/halfword, registers, cpsr). Default None = off.
+/// The C++ raw function pointer relied on zeroed stack slots (a latent UB the
+/// Step 14 Machine refactor exposed); here it is an owned, explicitly-none
+/// boxed closure.
+pub type TraceFn = Box<dyn FnMut(u32, u32, &[u32; 16], u32)>;
+
+pub struct Cpu {
+    /// r13=sp r14=lr r15=pc (r15 == fetch_addr + 8)
+    pub r: [u32; 16],
+    /// N/Z/C/V clear, SVC mode (0x13), IRQ+FIQ masked
+    pub cpsr: u32,
+    /// T state; BX / exceptions / SPSR-restore set this
+    pub thumb: bool,
+    pub cycles: u64,
+
+    // SPSR per banked mode (saved CPSR on entry). Bank index: USR=0, FIQ=1,
+    // IRQ=2, SVC=3, ABT=4, UND=5.
+    pub spsr_bank: [u32; 6],
+    /// Per-mode LR bank (r14). An exception overwrites the target mode's r14.
+    pub r14_bank: [u32; 6],
+    /// Per-mode SP bank (r13). Reset seeds every bank with the hardware reset
+    /// value 0x03007FE0 (GBATEK SP_irq), so a mode the game never initializes
+    /// still has a valid IWRAM stack. USR/System share slot 0.
+    pub sp_bank: [u32; 6],
+
+    /// GBA master enable (internal; no MMIO bit). Synced from 0x04000208 at
+    /// every instruction boundary.
+    pub ime: bool,
+    /// ei() raises ime at the NEXT instruction boundary
+    pub ei_pending: bool,
+    /// HALT mode (GBATEK 0x04000301 HALTCNT). While set the CPU executes
+    /// nothing; it wakes when (IE & IF) != 0.
+    pub halted: bool,
+
+    /// Exception vectors live at vectorBase + {SWI 0x08, IRQ 0x18, FIQ 0x1C}.
+    /// Real hardware: vectorBase == 0 (BIOS at 0x00000000). Test hook: the
+    /// harness points vectorBase at EWRAM and installs a handler there.
+    pub vector_base: u32,
+
+    pub trace_instr: Option<TraceFn>,
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Cpu {
+    /// Mirrors the C++ in-class member initializers (cpsr default 0xD3).
+    pub fn new() -> Self {
+        Cpu {
+            r: [0; 16],
+            cpsr: 0xD3,
+            thumb: false,
+            cycles: 0,
+            spsr_bank: [0; 6],
+            r14_bank: [0; 6],
+            sp_bank: [0; 6],
+            ime: false,
+            ei_pending: false,
+            halted: false,
+            vector_base: 0,
+            trace_instr: None,
+        }
+    }
+
+    // --- processor modes ---------------------------------------------------
+    pub fn mode(&self) -> u32 {
+        self.cpsr & 0x1F
+    }
+
+    pub fn set_mode(&mut self, m: u32) {
+        self.cpsr = (self.cpsr & !0x1F) | m;
+    }
+
+    /// Bank index for the per-mode SPSR/LR/SP arrays. Unknown modes -> 0.
+    pub fn bank_idx(m: u32) -> usize {
+        match m {
+            MODE_FIQ => 1,
+            MODE_IRQ => 2,
+            MODE_SVC => 3,
+            MODE_ABT => 4,
+            MODE_UND => 5,
+            _ => 0, // USR (0x10) and anything else -> slot 0
+        }
+    }
+
+    /// Swap the active processor mode, banking the outgoing mode's r13/r14 and
+    /// loading the incoming mode's r13/r14. No-op when unchanged. On real ARM
+    /// every privileged mode owns its own SP -- without banking, the game's
+    /// IRQ handler pushes onto the interrupted mode's stack and corrupts
+    /// frames below SP (the SpongeBob tile-copy corruption root cause).
+    pub fn switch_mode(&mut self, new_mode: u32) {
+        let old = self.mode();
+        if old == new_mode {
+            return;
+        }
+        let ob = Self::bank_idx(old);
+        let nb = Self::bank_idx(new_mode);
+        self.sp_bank[ob] = self.r[13]; // save outgoing SP
+        self.r14_bank[ob] = self.r[14]; // save outgoing LR
+        self.cpsr = (self.cpsr & !0x1F) | new_mode; // switch mode bits
+        self.r[13] = self.sp_bank[nb]; // load incoming SP
+        self.r[14] = self.r14_bank[nb]; // load incoming LR
+    }
+
+    // --- CPSR condition flags ----------------------------------------------
+    pub fn flag_n(&self) -> bool {
+        (self.cpsr >> 31) & 1 != 0
+    }
+    pub fn flag_z(&self) -> bool {
+        (self.cpsr >> 30) & 1 != 0
+    }
+    pub fn flag_c(&self) -> bool {
+        (self.cpsr >> 29) & 1 != 0
+    }
+    pub fn flag_v(&self) -> bool {
+        (self.cpsr >> 28) & 1 != 0
+    }
+
+    pub fn set_flags(&mut self, n: bool, z: bool, c: bool, v: bool) {
+        self.cpsr = (self.cpsr & 0x0FFF_FFFF)
+            | ((n as u32) << 31)
+            | ((z as u32) << 30)
+            | ((c as u32) << 29)
+            | ((v as u32) << 28);
+    }
+
+    /// Condition-code evaluation (bits[31:28]); cond 0xE/0xF treat AL.
+    pub fn cond_holds(&self, cond: u32) -> bool {
+        let (n, z, c, v) = (self.flag_n(), self.flag_z(), self.flag_c(), self.flag_v());
+        match cond & 0xF {
+            0b0000 => z,
+            0b0001 => !z,
+            0b0010 => c,
+            0b0011 => !c,
+            0b0100 => n,
+            0b0101 => !n,
+            0b0110 => v,
+            0b0111 => !v,
+            0b1000 => c && !z,
+            0b1001 => !c || z,
+            0b1010 => n == v,
+            0b1011 => n != v,
+            0b1100 => !z && (n == v),
+            0b1101 => z || (n != v),
+            _ => true, // 0xE AL; 0xF (NV) treated AL (Step 04 convention)
+        }
+    }
+
+    /// Reset to GBA boot state: PC = romBase + 8 (boot skips the vector
+    /// table), IRQ/FIQ masked, all GP regs 0. Boot mode defaults to USER
+    /// (0x10) so a retail `bl wrapper; swi; mov pc,lr` BIOS call does not
+    /// clobber its own link register; GBA_BOOT_MODE (C-strtol base 0)
+    /// overrides for A/B testing.
+    pub fn reset(&mut self, rom_base: u32) {
+        self.r = [0; 16];
+        self.r14_bank = [0; 6]; // fresh LR banks
+                                // Seed every SP bank with the hardware reset value (GBATEK:
+                                // SP_irq = 0x03007FE0 at reset).
+        self.sp_bank = [0x0300_7FE0; 6];
+        let mut boot_mode: u32 = 0x10; // USER (0x10) + IRQ/FIQ masked
+        if let Ok(e) = std::env::var("GBA_BOOT_MODE") {
+            if let Some(v) = parse_c_long(&e) {
+                if (0..=0x1F).contains(&v) {
+                    boot_mode = v as u32;
+                }
+            }
+        }
+        self.cpsr = boot_mode | 0xC0; // boot mode + IRQ/FIQ masked (0xC0)
+        self.thumb = false;
+        self.cycles = 0;
+        self.r[13] = 0x0300_7F00; // sp: top of EWRAM (documented choice)
+        self.r[15] = rom_base.wrapping_add(8); // GBA boot: past the vector table
+        self.ime = false; // fresh interrupt state (harnesses reuse one Cpu)
+        self.ei_pending = false;
+        self.halted = false;
+    }
+
+    // --- interrupt master enable + EI delay (gboy lesson) -------------------
+    pub fn ei(&mut self) {
+        self.ei_pending = true;
+    }
+
+    pub fn di<B: Bus>(&mut self, bus: &mut B) {
+        self.ei_pending = false;
+        self.ime = false;
+        // Mirror the disable into the IME register so the per-boundary sync in
+        // step() cannot resurrect it (and a stale MMIO=1 from a previous test
+        // case cannot leak into this one -- handRun reuses one Bus).
+        bus.write16(0x0400_0208, 0, self.r[15]);
+    }
+
+    /// IRQ dispatch at an instruction boundary. Returns true when an exception
+    /// was taken. Requires ime && !(cpsr.I). IE/IF read from MMIO
+    /// (0x04000200 / 0x04000202, GBATEK). All IRQ bits share vector 0x18.
+    /// LR_irq = (not-yet-executed addr)+4.
+    pub fn poll_irq<B: Bus>(&mut self, bus: &mut B) -> bool {
+        if !self.ime {
+            return false;
+        }
+        if self.cpsr & 0x80 != 0 {
+            return false; // CPSR.I masks IRQ
+        }
+        let ie = bus.read16(0x0400_0200, 0, false);
+        let iflg = bus.read16(0x0400_0202, 0, false);
+        if (ie & iflg) == 0 {
+            return false;
+        }
+        let not_executed = self.r[15].wrapping_sub(8); // the instruction about to run
+        self.enter_exception(
+            self.vector_base.wrapping_add(0x18),
+            MODE_IRQ,
+            true,  // setI
+            false, // setF
+            not_executed.wrapping_add(4),
+        );
+        true
+    }
+
+    /// Take an exception: save CPSR into the NEW mode's SPSR (with the T bit
+    /// carried in CPSR bit 24 -- emulator convention), switch mode, force ARM
+    /// state (thumb=false, T=0), write the banked LR, jump to `vector`.
+    pub fn enter_exception(
+        &mut self,
+        vector: u32,
+        new_mode: u32,
+        set_i: bool,
+        set_f: bool,
+        ret_addr: u32,
+    ) {
+        let mut saved = self.cpsr;
+        if self.thumb {
+            saved |= 1 << 24;
+        } else {
+            saved &= !(1 << 24);
+        }
+        self.spsr_bank[Self::bank_idx(new_mode)] = saved; // SPSR of the NEW mode
+        self.switch_mode(new_mode); // bank outgoing r14
+        self.cpsr &= !(1 << 24); // T=0 (ARM state on entry)
+        if set_i {
+            self.cpsr |= 0x80;
+        }
+        if set_f {
+            self.cpsr |= 0x40;
+        }
+        self.thumb = false;
+        self.r[14] = ret_addr;
+        self.r[15] = vector.wrapping_add(8); // fetch resumes at `vector`
+    }
+
+    /// Exception return helper: a MOVS/SUBS that writes PC in a banked mode
+    /// restores CPSR from that mode's SPSR (and re-syncs the thumb flag).
+    pub fn restore_cpsr_on_return(&mut self) {
+        let v = self.spsr_bank[Self::bank_idx(self.mode())];
+        let target = v & 0x1F;
+        let cur = self.mode();
+        if cur != target {
+            // bank exception SP+LR back
+            let cb = Self::bank_idx(cur);
+            let tb = Self::bank_idx(target);
+            self.sp_bank[cb] = self.r[13];
+            self.r14_bank[cb] = self.r[14];
+            self.r[13] = self.sp_bank[tb];
+            self.r[14] = self.r14_bank[tb];
+        }
+        self.cpsr = v;
+        self.thumb = (v >> 24) & 1 != 0; // re-sync T state
+    }
+
+    /// Native SWI #6 (Div) -- BIOS-less bridge (Step 06).
+    /// Retail semantics: r0 = Number / Divisor (signed, truncates toward
+    /// zero), r1 = Number % Divisor (sign of dividend), r3 = |quotient|.
+    /// Div-by-zero: retail hangs for |Number| >= 2; we leave the registers
+    /// unchanged. INT32_MIN / -1 wraps to 0x80000000 like the hardware.
+    pub fn svc_div(&mut self) {
+        let a = self.r[0] as i32;
+        let b = self.r[1] as i32;
+        if b == 0 {
+            return; // simplification: retail hangs
+        }
+        let (q, rem) = if a == i32::MIN && b == -1 {
+            (i32::MIN, 0) // overflow wrap
+        } else {
+            (a.wrapping_div(b), a.wrapping_rem(b))
+        };
+        self.r[0] = q as u32;
+        self.r[1] = rem as u32;
+        self.r[3] = if q < 0 { (-q as i64) as u32 } else { q as u32 };
+    }
+
+    // ---------------- instruction boundary ---------------------------------
+    /// Every instruction boundary: (1) sync the IME register (0x04000208)
+    /// into the ime member, (2) dispatch a pending IRQ if IME is set and
+    /// CPSR.I is clear, (3) apply a deferred ei() raise and persist it,
+    /// (4) execute one instruction. The EI-delay models the gboy lesson:
+    /// ei() does not raise IME until AFTER this boundary's poll.
+    ///
+    /// Returns cycles consumed by this instruction.
+    pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        // On the GBA, IME is a pure MMIO register (0x04000208) -- there is no
+        // EI/DI instruction. Sync it first so a game's register write takes
+        // effect at the very next boundary's poll; the ei() test hook still
+        // gets exactly one deferred raise that lands after the poll.
+        self.ime = (bus.read16(0x0400_0208, self.r[15], false) & 1) != 0;
+        // HALT mode: a HALTCNT write latched a halt request on the Bus; the
+        // CPU picks it up at the next boundary and pauses. While paused it
+        // advances the master clock in line-sized slices without executing
+        // anything. An enabled, pending IRQ ((IE & IF) != 0) wakes it.
+        if bus.consume_halt() {
+            self.halted = true;
+        }
+        if self.halted {
+            let ie = bus.read16(0x0400_0200, self.r[15], false);
+            let iflg = bus.read16(0x0400_0202, self.r[15], false);
+            if halt_debug() {
+                eprintln!(
+                    "[halt] ie=0x{:02x} if=0x{:02x} wake={}",
+                    ie,
+                    iflg,
+                    (ie & iflg) != 0
+                );
+            }
+            if (ie & iflg) == 0 {
+                const K_HALT_SLICE: u32 = 1232; // one PPU line (Ppu::kLineCycles)
+                self.cycles += K_HALT_SLICE as u64;
+                return K_HALT_SLICE;
+            }
+            self.halted = false; // woken: fall through to poll_irq
+        }
+        if self.poll_irq(bus) {
+            self.cycles += 3;
+            return 3; // exception entry cost (documented choice)
+        }
+        if self.ei_pending {
+            self.ei_pending = false;
+            self.ime = true;
+            // Persist the raise into the register, or the next boundary's sync
+            // (which reads MMIO=0) would cancel it before it is ever polled.
+            bus.write16(0x0400_0208, 1, self.r[15]);
+        }
+        if self.thumb {
+            self.step_thumb(bus)
+        } else {
+            self.step_arm(bus)
+        }
+    }
+
+    // ---------------- ARM-mode interpreter (Step 04 + SWI) ------------------
+    pub fn step_arm<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        let addr = self.r[15].wrapping_sub(8);
+        let w = bus.read32(addr, addr, false); // fetch, trace-bypassed
+        let mut next = addr.wrapping_add(4);
+        let mut cost: u32 = 1;
+        let mut exception_taken = false;
+
+        if let Some(f) = self.trace_instr.as_mut() {
+            f(addr, w, &self.r, self.cpsr);
+        }
+
+        let cond = (w >> 28) & 0xF;
+        let exec = self.cond_holds(cond);
+        let b27_24 = (w >> 24) & 0xF;
+        let b7_4 = (w >> 4) & 0xF;
+
+        if exec {
+            if b27_24 == 0 && b7_4 == 9 {
+                // ================= multiply family =================
+                // Field map verified against keystone+capstone (ARMv4T):
+                // Rn=[3:0], Rm=[11:8]. 32-bit MUL/MLA: Rd=[19:16], addend
+                // Ra=[15:12]. 64-bit UMULL/SMULL/UMLAL/SMLAL (bit23=1):
+                // RdLo=[15:12], RdHi=[19:16], bit22=signed, bit21=accumulate.
+                let rn = w & 0xF;
+                let rm = (w >> 8) & 0xF;
+                let f15_12 = (w >> 12) & 0xF;
+                let f19_16 = (w >> 16) & 0xF;
+                if (w >> 23) & 1 != 0 {
+                    let signed_ = (w >> 22) & 1 != 0;
+                    let accum = (w >> 21) & 1 != 0;
+                    let x = if signed_ {
+                        self.r[rn as usize] as i32 as i64
+                    } else {
+                        self.r[rn as usize] as i64
+                    };
+                    let y = if signed_ {
+                        self.r[rm as usize] as i32 as i64
+                    } else {
+                        self.r[rm as usize] as i64
+                    };
+                    let prod = (x.wrapping_mul(y)) as u64;
+                    if accum {
+                        let cur = ((self.r[f19_16 as usize] as u64) << 32)
+                            | self.r[f15_12 as usize] as u64;
+                        let cur = cur.wrapping_add(prod);
+                        self.r[f15_12 as usize] = cur as u32;
+                        self.r[f19_16 as usize] = (cur >> 32) as u32;
+                    } else {
+                        self.r[f15_12 as usize] = prod as u32;
+                        self.r[f19_16 as usize] = (prod >> 32) as u32;
+                    }
+                    cost = 2;
+                } else {
+                    // 32-bit: bit21=A (accumulate), bit20=S (flags). C/V left
+                    // unchanged (UNPREDICTABLE on hardware for MUL/MLA with S).
+                    let a = (w >> 21) & 1 != 0;
+                    let s = (w >> 20) & 1 != 0;
+                    let mut res = (self.r[rn as usize] as u64 * self.r[rm as usize] as u64) as u32;
+                    if a {
+                        res = res.wrapping_add(self.r[f15_12 as usize]);
+                    }
+                    self.r[f19_16 as usize] = res;
+                    if s {
+                        self.set_flags(
+                            (res >> 31) & 1 != 0,
+                            res == 0,
+                            self.flag_c(),
+                            self.flag_v(),
+                        );
+                    }
+                    cost = 1;
+                }
+            } else if ((w >> 25) & 7) == 4 {
+                // ================= LDM / STM =================
+                // bit22 = S/^ : for LDM with PC in the register list the CPSR
+                // is loaded from the PC memory word (LDM{...}^).
+                let pre = (w >> 24) & 1 != 0;
+                let up = (w >> 23) & 1 != 0;
+                let s_bit = (w >> 22) & 1 != 0;
+                let wb = (w >> 21) & 1 != 0;
+                let load = (w >> 20) & 1 != 0;
+                let rn_idx = (w >> 16) & 0xF;
+                let rn = self.r[rn_idx as usize];
+                let list = w & 0xFFFF;
+                let n = list.count_ones();
+                // ARM LDM/STM register<->address mapping: the register list
+                // (ascending) maps onto a contiguous block of N words
+                // (ascending): the LOWEST-numbered register lives at the
+                // LOWEST address in every variant. P/U only select the block's
+                // position relative to Rn.
+                let (lo, wback) = if n == 0 {
+                    // empty list: UNPREDICTABLE, leave Rn
+                    (rn, rn)
+                } else if up {
+                    (
+                        if pre { rn.wrapping_add(4) } else { rn },
+                        rn.wrapping_add(4 * n),
+                    )
+                } else {
+                    let lo = if pre {
+                        rn.wrapping_sub(4 * n)
+                    } else {
+                        rn.wrapping_sub(4 * (n - 1))
+                    };
+                    (lo, lo)
+                };
+                let mut cur = lo;
+                let mut pc_val = 0u32;
+                let mut pc_in = false;
+                for reg in 0..16u32 {
+                    if list & (1 << reg) == 0 {
+                        continue;
+                    }
+                    if load {
+                        let v = bus.read32(cur, addr, true);
+                        if reg == 15 {
+                            pc_val = v;
+                            pc_in = true;
+                        } else {
+                            self.r[reg as usize] = v;
+                        }
+                    } else {
+                        bus.write32(
+                            cur,
+                            if reg == 15 {
+                                self.r[15]
+                            } else {
+                                self.r[reg as usize]
+                            },
+                            addr,
+                        );
+                    }
+                    cur = cur.wrapping_add(4); // always ascending inside the block
+                }
+                if wb {
+                    self.r[rn_idx as usize] = wback;
+                }
+                if load && pc_in {
+                    next = pc_val; // standard LDM branch to the PC word
+                    if s_bit {
+                        self.cpsr = pc_val; // LDM^: CPSR sourced from the PC word
+                    }
+                }
+                cost = 1 + n;
+            } else if ((w >> 26) & 3) == 1 {
+                // ============ single transfer: word / byte ============
+                // bits[27:26]==01. bit25 selects immediate(0)/register(1).
+                let u = (w >> 23) & 1 != 0;
+                let b = (w >> 22) & 1 != 0;
+                let wb = (w >> 21) & 1 != 0;
+                let l = (w >> 20) & 1 != 0;
+                let p = (w >> 24) & 1 != 0;
+                let rn_idx = (w >> 16) & 0xF;
+                let rt = (w >> 12) & 0xF;
+                let rn = self.r[rn_idx as usize];
+                let (offset, mem_addr) = if (w >> 25) & 1 != 0 {
+                    // register offset: Rm=[3:0], shift type=[6:5], amount=[11:7]
+                    let rm = w & 0xF;
+                    let ty = (w >> 5) & 3;
+                    let amt = (w >> 7) & 0x1F;
+                    let (off, _dummy) = barrel_shift(self.r[rm as usize], ty, amt, self.flag_c());
+                    (
+                        off,
+                        if u {
+                            rn.wrapping_add(off)
+                        } else {
+                            rn.wrapping_sub(off)
+                        },
+                    )
+                } else {
+                    let off = w & 0xFFF;
+                    (
+                        off,
+                        if p {
+                            if u {
+                                rn.wrapping_add(off)
+                            } else {
+                                rn.wrapping_sub(off)
+                            }
+                        } else {
+                            rn
+                        },
+                    )
+                };
+                let result;
+                if l {
+                    result = if b {
+                        bus.read8(mem_addr, addr, true) as u32
+                    } else {
+                        bus.read32(mem_addr, addr, true)
+                    };
+                    if rt == 15 {
+                        next = result;
+                    } else {
+                        self.r[rt as usize] = result;
+                    }
+                } else if b {
+                    bus.write8(mem_addr, (self.r[rt as usize] & 0xFF) as u8, addr);
+                } else {
+                    bus.write32(mem_addr, self.r[rt as usize], addr);
+                }
+                if (w >> 25) & 1 == 0 {
+                    // immediate-offset forms only
+                    if !p {
+                        self.r[rn_idx as usize] = if u {
+                            rn.wrapping_add(offset)
+                        } else {
+                            rn.wrapping_sub(offset)
+                        }; // post: always
+                    } else if wb {
+                        self.r[rn_idx as usize] = mem_addr; // pre: if W
+                    }
+                }
+                cost = 2;
+            } else if ((w >> 25) & 7) == 0
+                && (w >> 22) & 1 != 0
+                && (b7_4 == 0xB || b7_4 == 0xD || b7_4 == 0xF)
+            {
+                // ===== halfword / signed single transfer, IMMEDIATE offset =====
+                // bits[27:25]=000, bit22=1, bits[7:4]=1011/1101/1111 select
+                // LDRH/STRH (0xB), LDRSB (0xD), LDRSH (0xF).
+                // bit24=P, bit23=U, bit21=W, bit20=L. Offset = bits[11:8]*16
+                // + bits[3:0] (imm4H:imm4L, range 0x00-0xFF).
+                let p = (w >> 24) & 1 != 0;
+                let u = (w >> 23) & 1 != 0;
+                let wb = (w >> 21) & 1 != 0;
+                let l = (w >> 20) & 1 != 0;
+                let rn_idx = (w >> 16) & 0xF;
+                let rt = (w >> 12) & 0xF;
+                let rn = self.r[rn_idx as usize];
+                let offset = ((w >> 8) & 0xF) * 16 + (w & 0xF);
+                let mem_addr = if p {
+                    if u {
+                        rn.wrapping_add(offset)
+                    } else {
+                        rn.wrapping_sub(offset)
+                    }
+                } else {
+                    rn
+                };
+                if l {
+                    let result = if b7_4 == 0xB {
+                        bus.read16(mem_addr, addr, true) as u32
+                    } else if b7_4 == 0xD {
+                        (bus.read8(mem_addr, addr, true) as i8) as i32 as u32
+                    } else {
+                        (bus.read16(mem_addr, addr, true) as i16) as i32 as u32
+                    };
+                    if rt == 15 {
+                        next = result;
+                    } else {
+                        self.r[rt as usize] = result;
+                    }
+                } else if b7_4 == 0xB {
+                    bus.write16(mem_addr, (self.r[rt as usize] & 0xFFFF) as u16, addr);
+                }
+                if !p {
+                    self.r[rn_idx as usize] = if u {
+                        rn.wrapping_add(offset)
+                    } else {
+                        rn.wrapping_sub(offset)
+                    };
+                } else if wb {
+                    self.r[rn_idx as usize] = mem_addr;
+                }
+                cost = 2;
+            } else if b27_24 == 0xA || b27_24 == 0xB {
+                // ================= B / BL =================
+                let imm24 = w & 0xFFFFFF;
+                let mut off = (imm24 << 2) as i32;
+                if imm24 & 0x80_0000 != 0 {
+                    off |= 0xFF00_0000u32 as i32; // sign-extend
+                }
+                let target = self.r[15].wrapping_add(off as u32); // r[15]==addr+8
+                if b27_24 == 0xB {
+                    self.r[14] = addr.wrapping_add(4);
+                }
+                next = target;
+                cost = if b27_24 == 0xB { 3 } else { 2 };
+            } else if b27_24 == 0x1 {
+                // ===== misc / halfword / signed (bits[27:24]==0001) =====
+                if (w & 0x0FFF_FFF0) == 0x012F_FF10 {
+                    let rm = w & 0xF;
+                    let target = self.r[rm as usize] & !1u32;
+                    self.thumb = self.r[rm as usize] & 1 != 0;
+                    next = target;
+                    cost = 2; // BX
+                } else if (w & 0x0FFF_FFF0) == 0x012F_FF30 {
+                    let rm = w & 0xF;
+                    self.r[14] = addr.wrapping_add(4);
+                    let target = self.r[rm as usize] & !1u32;
+                    self.thumb = self.r[rm as usize] & 1 != 0;
+                    next = target;
+                    cost = 2; // BLX (reg)
+                } else if b7_4 == 9 {
+                    // SWP / SWPB: Rd=[15:12], Rn=[19:16], Rm=[3:0]; B=bit22.
+                    // Atomic swap: Rd <- Mem[Rn]; Mem[Rn] <- Rm.
+                    let rd = (w >> 12) & 0xF;
+                    let rn = (w >> 16) & 0xF;
+                    let rm = w & 0xF;
+                    let mem_addr = self.r[rn as usize];
+                    let loaded;
+                    if (w >> 22) & 1 != 0 {
+                        loaded = bus.read8(mem_addr, addr, true) as u32;
+                        bus.write8(mem_addr, (self.r[rm as usize] & 0xFF) as u8, addr);
+                    } else {
+                        loaded = bus.read32(mem_addr, addr, true);
+                        bus.write32(mem_addr, self.r[rm as usize], addr);
+                    }
+                    self.r[rd as usize] = loaded;
+                    cost = 3;
+                } else if (w >> 22) & 1 == 0 && (b7_4 == 0xB || b7_4 == 0xD || b7_4 == 0xF) {
+                    // ---- halfword / signed single transfer, REGISTER offset ----
+                    // bits[27:24]=0001, bit22=0, bits[7:4]=1011/1101/1111.
+                    // ARMv4T has NO shifted register offset for halfword forms:
+                    // memAddr = U ? Rn+Rm : Rn-Rm, U=bit23, L=bit20, Rm=[3:0].
+                    let u = (w >> 23) & 1 != 0;
+                    let l = (w >> 20) & 1 != 0;
+                    let rn_idx = (w >> 16) & 0xF;
+                    let rt = (w >> 12) & 0xF;
+                    let rm = w & 0xF;
+                    let mem_addr = if u {
+                        self.r[rn_idx as usize].wrapping_add(self.r[rm as usize])
+                    } else {
+                        self.r[rn_idx as usize].wrapping_sub(self.r[rm as usize])
+                    };
+                    if l {
+                        let result = if b7_4 == 0xB {
+                            bus.read16(mem_addr, addr, true) as u32
+                        } else if b7_4 == 0xD {
+                            (bus.read8(mem_addr, addr, true) as i8) as i32 as u32
+                        } else {
+                            (bus.read16(mem_addr, addr, true) as i16) as i32 as u32
+                        };
+                        if rt == 15 {
+                            next = result;
+                        } else {
+                            self.r[rt as usize] = result;
+                        }
+                    } else if b7_4 == 0xB {
+                        bus.write16(mem_addr, (self.r[rt as usize] & 0xFFFF) as u16, addr);
+                    }
+                    cost = 2;
+                } else if ((w >> 24) & 0xF) == 0x1
+                    && (w >> 23) & 1 == 0
+                    && (w >> 21) & 1 == 0
+                    && (w >> 20) & 1 == 0
+                    && ((w >> 16) & 0xF) == 0xF
+                    && ((w >> 4) & 0xFF) == 0
+                {
+                    // MRS Rd, cpsr (0xE10F0000 | Rd; keystone-verified). Strict
+                    // pattern: bit22=1 selects SPSR (of the current mode);
+                    // else CPSR. spsr reads not modeled (Step 05).
+                    let rd = (w >> 12) & 0xF;
+                    if (w >> 22) & 1 != 0 {
+                        self.r[rd as usize] = self.spsr_bank[Self::bank_idx(self.mode())];
+                    } else {
+                        self.r[rd as usize] = self.cpsr;
+                    }
+                    cost = 1;
+                } else if ((w >> 24) & 0xF) == 0x1
+                    && (w >> 23) & 1 == 0
+                    && (w >> 21) & 1 != 0
+                    && (w >> 20) & 1 == 0
+                    && ((w >> 12) & 0xF) == 0xF
+                    && ((w >> 4) & 0xFF) == 0
+                {
+                    // MSR cpsr_fc, Rm (keystone-verified: cpsr_c=0xE121F000,
+                    // cpsr=0xE129F000, spsr_c=0xE161F000; bit22=1 selects
+                    // spsr). spsr writes are ignored (not modeled).
+                    let rm = w & 0xF;
+                    // Field-specifier bits[19:16]: bit0=c control, bit1=x
+                    // extension, bit2=s status, bit3=f flags.
+                    let mask_field = (w >> 16) & 0xF;
+                    let mut mask = 0u32;
+                    if mask_field & 1 != 0 {
+                        mask |= 0x0000_00FF; // c: control
+                    }
+                    if mask_field & 2 != 0 {
+                        mask |= 0x0000_FF00; // x: extension
+                    }
+                    if mask_field & 4 != 0 {
+                        mask |= 0xFF00_0000; // s: status
+                    }
+                    if mask_field & 8 != 0 {
+                        mask |= 0x00FF_0000; // f: flags
+                    }
+                    let src = self.r[rm as usize] & mask;
+                    if (w >> 22) & 1 != 0 {
+                        // MSR spsr_*: write the SPSR bank of the current mode.
+                        let bi = Self::bank_idx(self.mode());
+                        self.spsr_bank[bi] = (self.spsr_bank[bi] & !mask) | src;
+                    } else {
+                        let next_cpsr = (self.cpsr & !mask) | src;
+                        let new_mode = next_cpsr & 0x1F;
+                        if new_mode != self.mode() {
+                            // MSR wrote mode bits: swap SP+LR banks exactly
+                            // like switchMode() -- Step 14b fix.
+                            let ob = Self::bank_idx(self.mode());
+                            let nb = Self::bank_idx(new_mode);
+                            self.sp_bank[ob] = self.r[13];
+                            self.r14_bank[ob] = self.r[14];
+                            self.cpsr = next_cpsr;
+                            self.r[13] = self.sp_bank[nb];
+                            self.r[14] = self.r14_bank[nb];
+                        } else {
+                            self.cpsr = next_cpsr;
+                        }
+                    }
+                    cost = 1;
+                } else {
+                    // fall through: register data-processing with
+                    // bits[27:24]==0001 (TST/TEQ/CMP/CMN/ORR/MOV/BIC/MVN, I=0)
+                    cost = self.data_processing(w, &mut next);
+                }
+            } else if b27_24 == 0xF {
+                // ================= SWI / SVC (Step 05/06) =================
+                // Software interrupt -> SVC exception. LR_svc = addr + 4.
+                self.enter_exception(
+                    self.vector_base.wrapping_add(0x08),
+                    MODE_SVC,
+                    false, // setI
+                    false, // setF
+                    addr.wrapping_add(4),
+                );
+                exception_taken = true;
+                cost = 1;
+                // BIOS-less native SWI service: the SWI number is the byte at
+                // [lr-2] == imm24 >> 16 (retail convention `swi #(n<<16)`).
+                // SWI #6 = Div -> compute it here; every other number is a
+                // no-op (full BIOS = Step 13).
+                if ((w >> 16) & 0xFF) == 6 {
+                    self.svc_div();
+                }
+            } else {
+                // ================= data processing =================
+                cost = self.data_processing(w, &mut next);
+            }
+        }
+
+        if !exception_taken {
+            self.r[15] = next.wrapping_add(8);
+        }
+        self.cycles += cost as u64;
+        cost
+    }
+
+    /// Register data-processing block shared by the dp fall-through and the
+    /// bits[27:24]==0001 misc fall-through (identical code in the C++
+    /// reference). `next` receives the branch target when Rd==PC is written.
+    /// Returns the instruction cost.
+    fn data_processing(&mut self, w: u32, next: &mut u32) -> u32 {
+        let i = (w >> 25) & 1 != 0;
+        let op = (w >> 21) & 0xF;
+        let rd = (w >> 12) & 0xF;
+        let rn_idx = (w >> 16) & 0xF;
+        let (op2, shifter_carry) = operand2(self, w, i);
+        let op1 = self.r[rn_idx as usize]; // Rn==15 reads r[15]==addr+8
+        let s = (w >> 20) & 1 != 0;
+        let (result, c_out, v_out) = data_alu(op, op1, op2, self.flag_c());
+        let flags_only = (0b1000..=0b1011).contains(&op);
+        if !flags_only && rd != 15 {
+            self.r[rd as usize] = result;
+        }
+        if s {
+            let n = (result >> 31) & 1 != 0;
+            let z = result == 0;
+            if op == 0b1101 || op == 0b1111 {
+                self.set_flags(n, z, shifter_carry, self.flag_v());
+            } else if op <= 0b0111 || op >= 0b1010 {
+                self.set_flags(n, z, c_out, v_out);
+            } else {
+                self.set_flags(n, z, shifter_carry, self.flag_v());
+            }
+        }
+        if rd == 15 && !flags_only {
+            if s && self.mode() != MODE_USR {
+                self.restore_cpsr_on_return(); // MOVS PC,lr
+            }
+            *next = result;
+        }
+        1 + if s { 1 } else { 0 }
+    }
+
+    // ---------------- Thumb-mode interpreter (Step 05) ----------------------
+    /// 16-bit ARMv4T Thumb only (the GBA has no Thumb-2). PC model: r[15] ==
+    /// addr + 8, so the real Thumb PC (addr + 4) is r[15] - 4.
+    pub fn step_thumb<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        let addr = self.r[15].wrapping_sub(8); // address of this halfword
+        let hw = bus.read16(addr, addr, false) as u32; // fetch, trace-bypassed
+        let mut next = addr.wrapping_add(2);
+        let mut cost: u32 = 1;
+        let mut exception_taken = false;
+        if let Some(f) = self.trace_instr.as_mut() {
+            f(addr, hw, &self.r, self.cpsr);
+        }
+
+        let pc_base = self.r[15].wrapping_sub(4); // real Thumb PC = addr + 4
+        let op11 = hw >> 11; // bits[15:11]
+
+        // ---- MOV imm8 (00100): flags unchanged ----
+        if (hw & 0xF800) == 0x2000 {
+            self.r[((hw >> 8) & 7) as usize] = hw & 0xFF;
+        }
+        // ---- CMP imm8 (00101): Rn - imm8, flags ----
+        else if (hw & 0xF800) == 0x2800 {
+            let rn = ((hw >> 8) & 7) as usize;
+            let imm = hw & 0xFF;
+            let a = self.r[rn];
+            let res = a.wrapping_sub(imm);
+            self.set_flags(
+                (res >> 31) & 1 != 0,
+                res == 0,
+                a >= imm,
+                ovf_sub(a, imm, res),
+            );
+        }
+        // ---- ADD imm8 (00110): Rd + imm8 (N/Z set; C/V kept -- capstone shows
+        //      "adds"; narrow-form flag detail flagged for Step 13) ----
+        else if (hw & 0xF800) == 0x3000 {
+            let rd = ((hw >> 8) & 7) as usize;
+            let imm = hw & 0xFF;
+            let res = self.r[rd].wrapping_add(imm);
+            self.set_flags((res >> 31) & 1 != 0, res == 0, self.flag_c(), self.flag_v());
+            self.r[rd] = res;
+        }
+        // ---- SUB imm8 (00111): Rd - imm8, flags ----
+        else if (hw & 0xF800) == 0x3800 {
+            let rd = ((hw >> 8) & 7) as usize;
+            let imm = hw & 0xFF;
+            let a = self.r[rd];
+            let res = a.wrapping_sub(imm);
+            self.set_flags(
+                (res >> 31) & 1 != 0,
+                res == 0,
+                a >= imm,
+                ovf_sub(a, imm, res),
+            );
+            self.r[rd] = res;
+        }
+        // ---- LSL/LSR/ASR imm5 (op11 = 00000/00001/00010) ----
+        else if op11 <= 2 {
+            let ty = op11;
+            let imm5 = (hw >> 6) & 0x1F;
+            let rn = ((hw >> 3) & 7) as usize;
+            let rd = (hw & 7) as usize;
+            let mut val = self.r[rn];
+            let mut carry = self.flag_c();
+            if ty == 0 {
+                // LSL
+                if imm5 == 0 {
+                    // shift by 0: carry unchanged (gboy lesson)
+                } else if imm5 >= 32 {
+                    carry = false;
+                    val = 0;
+                } else {
+                    carry = (val >> (32 - imm5)) & 1 != 0;
+                    val = val.wrapping_shl(imm5);
+                }
+            } else if ty == 1 {
+                // LSR
+                if imm5 == 0 {
+                    // carry unchanged
+                } else if imm5 >= 32 {
+                    carry = false;
+                    val = 0;
+                } else {
+                    carry = (val >> (imm5 - 1)) & 1 != 0;
+                    val = val.wrapping_shr(imm5);
+                }
+            } else {
+                // ASR
+                if imm5 == 0 {
+                    // carry unchanged
+                } else if imm5 >= 32 {
+                    carry = (val >> 31) & 1 != 0;
+                    val = if val & 0x8000_0000 != 0 {
+                        0xFFFF_FFFF
+                    } else {
+                        0
+                    };
+                } else {
+                    carry = (val >> (imm5 - 1)) & 1 != 0;
+                    val = (val as i32 >> imm5) as u32;
+                }
+            }
+            self.r[rd] = val;
+            self.set_flags((val >> 31) & 1 != 0, val == 0, carry, self.flag_v());
+        }
+        // ---- ADD/SUB reg (00011): 0x1800=ADD, 0x1A00=SUB; Rdn = Rdn (+-) Rm ----
+        else if (hw & 0xFE00) == 0x1800 || (hw & 0xFE00) == 0x1A00 {
+            let sub = (hw & 0x0200) != 0; // bit9 selects SUB
+            let rm = ((hw >> 6) & 7) as usize;
+            let rdn = (hw & 7) as usize;
+            let a = self.r[rdn];
+            let b = self.r[rm];
+            let (res, c, v);
+            if !sub {
+                let t = (a as u64) + (b as u64);
+                res = t as u32;
+                c = (t >> 32) & 1 != 0;
+                v = ((a ^ b) & 0x8000_0000 == 0) && ((a ^ res) & 0x8000_0000 != 0);
+            } else {
+                res = a.wrapping_sub(b);
+                c = a >= b;
+                v = ovf_sub(a, b, res);
+            }
+            self.r[rdn] = res;
+            self.set_flags((res >> 31) & 1 != 0, res == 0, c, v);
+        }
+        // ---- 0x4000-0x47FF group ----
+        else if op11 == 8 {
+            if hw < 0x4400 {
+                // misc ops: Rdn = Rdn op Rm (op = bits[9:6]); all set flags.
+                let op = (hw >> 6) & 0xF;
+                let rm = ((hw >> 3) & 7) as usize;
+                let rdn = (hw & 7) as usize;
+                let a = self.r[rdn];
+                let b = self.r[rm];
+                let mut res = a;
+                let mut c = self.flag_c();
+                let mut v = self.flag_v(); // logical/MUL leave C/V untouched
+                match op {
+                    0 => res = a & b, // AND (N/Z)
+                    1 => res = a ^ b, // EOR (N/Z)
+                    2 => {
+                        // LSL (by Rm)
+                        let n = b & 0xFF;
+                        if n == 0 {
+                            res = a;
+                        } else if n >= 32 {
+                            res = 0;
+                            c = false;
+                        } else {
+                            c = (a >> (32 - n)) & 1 != 0;
+                            res = a.wrapping_shl(n);
+                        }
+                    }
+                    3 => {
+                        // LSR
+                        let n = b & 0xFF;
+                        if n == 0 {
+                            res = a;
+                        } else if n >= 32 {
+                            res = 0;
+                            c = false;
+                        } else {
+                            c = (a >> (n - 1)) & 1 != 0;
+                            res = a.wrapping_shr(n);
+                        }
+                    }
+                    4 => {
+                        // ASR
+                        let n = b & 0xFF;
+                        if n == 0 {
+                            res = a;
+                        } else if n >= 32 {
+                            c = (a >> 31) & 1 != 0;
+                            res = if a & 0x8000_0000 != 0 { 0xFFFF_FFFF } else { 0 };
+                        } else {
+                            c = (a >> (n - 1)) & 1 != 0;
+                            res = (a as i32 >> n) as u32;
+                        }
+                    }
+                    5 => {
+                        // ADC
+                        let t = (a as u64) + (b as u64) + if c { 1 } else { 0 };
+                        res = t as u32;
+                        c = (t >> 32) & 1 != 0;
+                        v = ((a ^ b) & 0x8000_0000 == 0) && ((a ^ res) & 0x8000_0000 != 0);
+                    }
+                    6 => {
+                        // SBC
+                        let bb = b.wrapping_add(if c { 0 } else { 1 });
+                        let t = (a as u64).wrapping_sub(bb as u64);
+                        res = t as u32;
+                        c = a >= bb;
+                        v = ((a ^ b) & 0x8000_0000 != 0) && ((a ^ res) & 0x8000_0000 != 0);
+                    }
+                    7 => {
+                        // ROR
+                        let n = b & 31;
+                        if n == 0 {
+                            res = a;
+                            c = (a >> 31) & 1 != 0;
+                        } else {
+                            c = (a >> (n - 1)) & 1 != 0;
+                            res = a.rotate_right(n);
+                        }
+                    }
+                    8 => res = a & b, // TST (flags-only)
+                    9 => {
+                        // NEG/RSB
+                        res = 0u32.wrapping_sub(b);
+                        c = b == 0; // C++: (0u >= b) -- borrow iff b == 0
+                        v = ovf_sub(0, b, res);
+                    }
+                    10 => {
+                        // CMP (flags-only)
+                        res = a.wrapping_sub(b);
+                        c = a >= b;
+                        v = ovf_sub(a, b, res);
+                    }
+                    11 => {
+                        // CMN
+                        let t = (a as u64) + (b as u64);
+                        res = t as u32;
+                        c = (t >> 32) & 1 != 0;
+                        v = ((a ^ b) & 0x8000_0000 == 0) && ((a ^ res) & 0x8000_0000 != 0);
+                    }
+                    12 => res = a | b,             // ORR (N/Z)
+                    13 => res = a.wrapping_mul(b), // MUL (N/Z only)
+                    14 => res = a & !b,            // BIC (N/Z)
+                    15 => res = !b,                // MVN (N/Z)
+                    _ => {}
+                }
+                let flag_only = op == 8 || op == 10 || op == 11;
+                if !flag_only {
+                    self.r[rdn] = res;
+                }
+                self.set_flags((res >> 31) & 1 != 0, res == 0, c, v);
+            } else if (hw >> 8) == 0x44 || (hw >> 8) == 0x45 {
+                // ADD (register): Rd = Rd + Rm; H = bit7 selects a high
+                // destination. (Best-effort encoding; Step 13.)
+                let h = (hw >> 7) & 1 != 0;
+                let rm = ((hw >> 3) & 0xF) as usize;
+                let rd = (hw & 7) as usize;
+                let dst = if h { 8 + rd } else { rd };
+                self.r[dst] = self.r[dst].wrapping_add(self.r[rm]);
+            } else if (hw >> 8) == 0x46 {
+                // MOV (register), Rm 0-15 (incl PC/LR): Rd = Rm
+                let rm = ((hw >> 3) & 0xF) as usize;
+                let rd = (hw & 7) as usize;
+                self.r[rd] = self.r[rm];
+            } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 == 0 {
+                // BX: switch instruction set; target = Rm & ~1, T = Rm bit0
+                let rm = ((hw >> 3) & 0xF) as usize;
+                let target = self.r[rm] & !1u32;
+                self.thumb = self.r[rm] & 1 != 0;
+                next = target;
+                cost = 2;
+            } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 != 0 {
+                // BLX (register): link (LR = addr+2, Thumb return) + switch
+                let rm = ((hw >> 3) & 0xF) as usize;
+                self.r[14] = addr.wrapping_add(2);
+                let target = self.r[rm] & !1u32;
+                self.thumb = self.r[rm] & 1 != 0;
+                next = target;
+                cost = 2;
+            } else {
+                cost = 1; // undefined within 0x4000-0x47FF -> NOP
+            }
+        }
+        // ---- LDR literal (PC-relative) (01001): Rt = [PC&~3 + imm8*4] ----
+        else if (hw & 0xF800) == 0x4800 {
+            let rt = ((hw >> 8) & 7) as usize;
+            let imm8 = hw & 0xFF;
+            let base = (pc_base & !3u32).wrapping_add(imm8 * 4u32);
+            self.r[rt] = bus.read32(base, addr, true);
+        }
+        // ---- LDR/STR [Rn, Rm] (0101x) ----
+        else if op11 == 0xA || op11 == 0xB {
+            let rm = ((hw >> 6) & 7) as usize;
+            let rn = ((hw >> 3) & 7) as usize;
+            let rt = (hw & 7) as usize;
+            let base = self.r[rn].wrapping_add(self.r[rm]);
+            let op = (hw >> 9) & 7; // bits[11:9] select the transfer
+            match op {
+                0 => bus.write32(base, self.r[rt], addr), // 0x5000 STR
+                2 => bus.write8(base, (self.r[rt] & 0xFF) as u8, addr), // 0x5400 STRB
+                3 => {
+                    // 0x5600 LDRSB
+                    let sb = bus.read8(base, addr, true) as i8;
+                    self.r[rt] = sb as i32 as u32;
+                }
+                4 => self.r[rt] = bus.read32(base, addr, true), // 0x5800 LDR
+                5 => self.r[rt] = bus.read16(base, addr, true) as u32, // 0x5A00 LDRH
+                6 => self.r[rt] = bus.read8(base, addr, true) as u32, // 0x5C00 LDRB
+                7 => {
+                    // 0x5E00 LDRSH
+                    let sh = bus.read16(base, addr, true) as i16;
+                    self.r[rt] = sh as i32 as u32;
+                }
+                _ => {} // 0x5200 unused
+            }
+            cost = 2;
+        }
+        // ---- LDR/STR [Rn, #imm5*4] (op11 12..17; kind=op11>>1: 6 word,7 byte,8 half) ----
+        else if (0xC..=0x11).contains(&op11) {
+            let imm5 = (hw >> 6) & 0x1F;
+            let rn = ((hw >> 3) & 7) as usize;
+            let rt = (hw & 7) as usize;
+            let base = self.r[rn].wrapping_add(imm5 * 4u32);
+            let kind = op11 >> 1; // 6=word, 7=byte, 8=half
+            let is_load = (op11 & 1) != 0;
+            if !is_load {
+                if kind == 7 {
+                    bus.write8(base, (self.r[rt] & 0xFF) as u8, addr);
+                } else if kind == 8 {
+                    bus.write16(base, (self.r[rt] & 0xFFFF) as u16, addr);
+                } else {
+                    bus.write32(base, self.r[rt], addr);
+                }
+            } else {
+                let val = if kind == 7 {
+                    bus.read8(base, addr, true) as u32
+                } else if kind == 8 {
+                    bus.read16(base, addr, true) as u32
+                } else {
+                    bus.read32(base, addr, true)
+                };
+                self.r[rt] = val;
+            }
+            cost = 2;
+        }
+        // ---- LDR/STR [SP, #imm8*4] (10010/10011) ----
+        else if (hw & 0xF800) == 0x9000 || (hw & 0xF800) == 0x9800 {
+            let rt = ((hw >> 8) & 7) as usize;
+            let imm8 = hw & 0xFF;
+            let base = self.r[13].wrapping_add(imm8 * 4u32);
+            let is_load = (hw & 0x0800) != 0;
+            if is_load {
+                self.r[rt] = bus.read32(base, addr, true);
+            } else {
+                bus.write32(base, self.r[rt], addr);
+            }
+            cost = 2;
+        }
+        // ---- ADD/SUB SP (0xB0xx) + PUSH (0xB4xx/0xB5xx) ----
+        else if op11 == 0x16 {
+            // 0xB000-0xB7FF
+            let hi = (hw >> 8) & 0xFF;
+            if hi == 0xB0 {
+                // ADD SP (bit7=0) / SUB SP (bit7=1)
+                let sub = (hw >> 7) & 1 != 0;
+                let imm7 = hw & 0x7F;
+                self.r[13] = if sub {
+                    self.r[13].wrapping_sub(imm7 * 4u32)
+                } else {
+                    self.r[13].wrapping_add(imm7 * 4u32)
+                };
+            } else if hi == 0xB4 || hi == 0xB5 {
+                // PUSH {Rlist[, lr]}
+                let m = (hw >> 8) & 1 != 0;
+                let rlist = hw & 0xFF;
+                let mut n = rlist.count_ones();
+                if m {
+                    n += 1;
+                }
+                let sp = self.r[13].wrapping_sub(4 * n);
+                let mut cur = sp;
+                for reg in 0..8u32 {
+                    if rlist & (1 << reg) != 0 {
+                        bus.write32(cur, self.r[reg as usize], addr);
+                        cur = cur.wrapping_add(4);
+                    }
+                }
+                if m {
+                    bus.write32(cur, self.r[14], addr);
+                    // C++ bumps cur here too but never reads it; dead store dropped.
+                }
+                self.r[13] = sp;
+                cost = 1 + n;
+            } else {
+                cost = 1; // undefined -> NOP
+            }
+        }
+        // ---- POP (0xBCxx no pc / 0xBDxx with pc): bit8 selects PC ----
+        else if op11 == 0x17 {
+            // 0xB800-0xBFFF
+            let hi = (hw >> 8) & 0xFF;
+            if hi != 0xBC && hi != 0xBD {
+                cost = 1; // undefined -> NOP
+            } else {
+                let p = (hw >> 8) & 1 != 0;
+                let rlist = hw & 0xFF;
+                let n = rlist.count_ones();
+                let sp = self.r[13];
+                let mut cur = sp;
+                let mut pc_val = 0u32;
+                let mut pc_in = false;
+                for reg in 0..8u32 {
+                    if rlist & (1 << reg) != 0 {
+                        let v = bus.read32(cur, addr, true);
+                        self.r[reg as usize] = v;
+                        cur = cur.wrapping_add(4);
+                    }
+                }
+                if p {
+                    pc_val = bus.read32(cur, addr, true);
+                    // C++ bumps cur here too but never reads it; dead store dropped.
+                    pc_in = true;
+                }
+                self.r[13] = sp.wrapping_add(4 * (n + if p { 1 } else { 0 }));
+                if pc_in {
+                    next = pc_val;
+                    cost = 1 + (n + 1);
+                } else {
+                    cost = 1 + n;
+                }
+            }
+        }
+        // ---- STMIA (11000) / LDMIA (11001) ----
+        else if op11 == 0x18 || op11 == 0x19 {
+            let load = op11 == 0x19;
+            let rn = ((hw >> 8) & 0x7) as usize;
+            let rlist = hw & 0xFF;
+            let mut cur = self.r[rn];
+            let n = rlist.count_ones();
+            for reg in 0..8u32 {
+                if rlist & (1 << reg) != 0 {
+                    if load {
+                        let v = bus.read32(cur, addr, true);
+                        self.r[reg as usize] = v;
+                    } else {
+                        bus.write32(cur, self.r[reg as usize], addr);
+                    }
+                    cur = cur.wrapping_add(4);
+                }
+            }
+            self.r[rn] = cur;
+            cost = 1 + n;
+        }
+        // ---- B<cond> / UDF / SWI (1101x) ----
+        else if (hw >> 12) == 0xD {
+            let cond = (hw >> 8) & 0xF;
+            let imm8 = hw & 0xFF;
+            if cond == 0xF {
+                // SWI / SVC (Thumb: 1101 1111 imm8)
+                self.enter_exception(
+                    self.vector_base.wrapping_add(0x08),
+                    MODE_SVC,
+                    false, // setI
+                    false, // setF
+                    addr.wrapping_add(2),
+                );
+                exception_taken = true;
+                cost = 1;
+                // Thumb SWI number = imm8 (bits[7:0]). SWI #6 = Div.
+                if imm8 == 6 {
+                    self.svc_div();
+                }
+            } else if cond == 0xE {
+                // UDF (permanently undefined) -- treat as NOP
+                cost = 1;
+            } else if self.cond_holds(cond) {
+                let off = (imm8 as i8) as i32 * 2; // imm8 sign-extended *2
+                next = pc_base.wrapping_add(off as u32);
+                cost = 2;
+            } else {
+                cost = 1;
+            }
+        }
+        // ---- B (unconditional) (11100): imm11 sign-extended, *2 ----
+        else if op11 == 0x1C {
+            // 0xE000-0xE7FF
+            let imm11 = hw & 0x7FF;
+            let imm11s = if imm11 & 0x400 != 0 {
+                (imm11 as i32).wrapping_sub(0x800)
+            } else {
+                imm11 as i32
+            };
+            next = pc_base.wrapping_add((imm11s << 1) as u32);
+            cost = 2;
+        }
+        // ---- BL / BLX-immediate (32-bit, hw1 prefix 11110 = 0xF000..0xF7FF) ----
+        // Encodings verified against keystone 0.9.2 + capstone 5.0.7:
+        //   hw1:        11110 S imm10            S = bit10, imm10 = bits[9:0]
+        //   hw2 (BL):   11111 J1 J2 imm11        hw2 (BLX): 11101 J1 J2 imm11
+        //   offset = SignExtend22(imm10<<12 | J1<<11 | J2<<10 | imm11<<1)
+        //   target = (hw1addr + 4) + offset;   LR = hw1addr + 4.
+        // BL stays in Thumb; BLX switches to ARM.
+        else if op11 == 0x1E {
+            let hw2 = bus.read16(addr.wrapping_add(2), addr, false) as u32; // trace-bypassed
+            let imm10 = hw & 0x3FF;
+            let j1 = (hw2 >> 10) & 1;
+            let j2 = (hw2 >> 9) & 1;
+            let raw = (imm10 << 12) | (j1 << 11) | (j2 << 10) | ((hw2 & 0x1FF) << 1);
+            let off = if raw & 0x20_0000 != 0 {
+                (raw | 0xFFC0_0000) as i32
+            } else {
+                raw as i32
+            };
+            let target = addr.wrapping_add(4).wrapping_add(off as u32);
+            self.r[14] = addr.wrapping_add(4); // LR: next halfword
+            if (hw2 & 0xF800) == 0xF800 {
+                next = target; // BL (11111): Thumb
+            } else if (hw2 & 0xF800) == 0xE800 {
+                self.thumb = false; // BLX (11101): ARM
+                next = target;
+            } else {
+                next = addr.wrapping_add(4); // unknown pair: skip
+            }
+            cost = 2;
+        }
+        // ---- fallback: unknown -> NOP ----
+        else {
+            cost = 1;
+        }
+
+        if !exception_taken {
+            self.r[15] = next.wrapping_add(8);
+        }
+        self.cycles += cost as u64;
+        cost
+    }
+}
+
+// ---------------- barrel shifter (shared by all data-processing) -----------
+/// Shift `val` by `amount` (0..255), type 0=LSL 1=LSR 2=ASR 3=ROR. Produces a
+/// carry-out. EDGE CASE ("gboy lesson"): a shift by 0 leaves the carry
+/// unchanged -- deliberate, documented, unverified against hardware.
+fn barrel_shift(val: u32, ty: u32, amount: u32, carry_in: bool) -> (u32, bool) {
+    let a = amount & 0xFF;
+    if a == 0 {
+        return (val, carry_in);
+    }
+    match ty {
+        0 => {
+            // LSL
+            if a >= 32 {
+                (0, false)
+            } else {
+                ((val << a), (val >> (32 - a)) & 1 != 0)
+            }
+        }
+        1 => {
+            // LSR
+            if a >= 32 {
+                (0, false)
+            } else {
+                (val >> a, (val >> (a - 1)) & 1 != 0)
+            }
+        }
+        2 => {
+            // ASR
+            if a >= 32 {
+                (
+                    if val & 0x8000_0000 != 0 {
+                        0xFFFF_FFFF
+                    } else {
+                        0
+                    },
+                    (val >> 31) & 1 != 0,
+                )
+            } else {
+                ((val as i32 >> a) as u32, (val >> (a - 1)) & 1 != 0)
+            }
+        }
+        _ => {
+            // ROR
+            let n = a & 31;
+            if n == 0 {
+                (val, (val >> 31) & 1 != 0) // ROR by 32k
+            } else {
+                (val.rotate_right(n), (val >> (n - 1)) & 1 != 0)
+            }
+        }
+    }
+}
+
+fn ror32(v: u32, n: u32) -> u32 {
+    v.rotate_right(n & 31) // rotate_right masks internally; n==0 -> v
+}
+
+/// Thumb ADD/SUB overflow helper: V = signs of operands differ AND sign of
+/// result differs from operand sign.
+fn ovf_sub(a: u32, b: u32, res: u32) -> bool {
+    ((a ^ b) & 0x8000_0000 != 0) && ((a ^ res) & 0x8000_0000 != 0)
+}
+
+// ---------------- data-processing ALU --------------------------------------
+/// op = bits[24:21]. Arithmetic ops set carry/overflow; logical/shift ops
+/// leave them at carry_in (caller uses the shifter carry instead).
+/// Returns (result, carry_out, overflow_out).
+fn data_alu(op: u32, op1: u32, op2: u32, carry_in: bool) -> (u32, bool, bool) {
+    let mut carry_out = carry_in;
+    let mut overflow_out = false;
+    let a = op1 as u64;
+    let b = op2 as u64;
+    let result = match op {
+        0b0000 => op1 & op2, // AND
+        0b0001 => op1 ^ op2, // EOR
+        0b0010 => {
+            // SUB
+            carry_out = a >= b;
+            let r = a.wrapping_sub(b) as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 != 0) && ((op1 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b0011 => {
+            // RSB (op2 - op1)
+            carry_out = b >= a;
+            let r = b.wrapping_sub(a) as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 != 0) && ((op2 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b0100 => {
+            // ADD
+            let res = a + b;
+            carry_out = (res >> 32) & 1 != 0;
+            let r = res as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 == 0) && ((op1 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b0101 => {
+            // ADC (op1 + op2 + C)
+            let res = a + b + if carry_in { 1 } else { 0 };
+            carry_out = (res >> 32) & 1 != 0;
+            let r = res as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 == 0) && ((op1 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b0110 => {
+            // SBC (op1 - op2 - (1-C))
+            let bb = b + if carry_in { 0 } else { 1 };
+            carry_out = a >= bb;
+            let r = a.wrapping_sub(bb) as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 != 0) && ((op1 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b0111 => {
+            // RSC (op2 - op1 - (1-C))
+            let aa = a + if carry_in { 0 } else { 1 };
+            carry_out = b >= aa;
+            let r = b.wrapping_sub(aa) as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 != 0) && ((op2 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b1000 => op1 & op2, // TST
+        0b1001 => op1 ^ op2, // TEQ
+        0b1010 => {
+            // CMP (op1 - op2)
+            carry_out = a >= b;
+            let r = a.wrapping_sub(b) as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 != 0) && ((op1 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b1011 => {
+            // CMN (op1 + op2)
+            let res = a + b;
+            carry_out = (res >> 32) & 1 != 0;
+            let r = res as u32;
+            overflow_out = ((op1 ^ op2) & 0x8000_0000 == 0) && ((op1 ^ r) & 0x8000_0000 != 0);
+            r
+        }
+        0b1100 => op1 | op2,  // ORR
+        0b1101 => op2,        // MOV
+        0b1110 => op1 & !op2, // BIC
+        0b1111 => !op2,       // MVN
+        _ => op2,
+    };
+    (result, carry_out, overflow_out)
+}
+
+/// Decode operand2 (barrel-shifted). I = bit25 (1 = immediate).
+/// Returns (op2, shifter_carry).
+fn operand2(cpu: &Cpu, w: u32, i: bool) -> (u32, bool) {
+    if i {
+        let rot = (w >> 8) & 0xF;
+        let imm = w & 0xFF;
+        // immediate rotate: carry preserved
+        (ror32(imm, rot * 2), cpu.flag_c())
+    } else {
+        let rm = cpu.r[(w & 0xF) as usize];
+        let ty = (w >> 5) & 3;
+        if (w >> 4) & 1 != 0 {
+            // register-specified shift: amount = R[Rs] (bits[11:8])
+            let rs = ((w >> 8) & 0xF) as usize;
+            let amt = cpu.r[rs];
+            barrel_shift(rm, ty, amt, cpu.flag_c())
+        } else {
+            // immediate shift: amount = bits[11:7]. amount==0 => no shift.
+            let amt = (w >> 7) & 0x1F;
+            barrel_shift(rm, ty, amt, cpu.flag_c())
+        }
+    }
+}
+
+// ---------------- C-strtol emulation (GBA_BOOT_MODE, base 0) ----------------
+/// Mimic C strtol(s, NULL, 0): optional sign, optional 0x/0X (hex) or leading
+/// 0 (octal) prefix. Returns None on parse failure.
+fn parse_c_long(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let (neg, t) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t)
+    };
+    let (radix, digits) = if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
+    {
+        (16, rest)
+    } else if t.len() > 1 && t.starts_with('0') {
+        (8, &t[1..])
+    } else {
+        (10, t)
+    };
+    let v = i64::from_str_radix(digits, radix).ok()?;
+    Some(if neg { -v } else { v })
+}
+
+/// GBA_IRQ_DEBUG gate for the halt-mode trace (OnceLock = the C++ `static int
+/// dbg2 = -1` lazy init, thread-safe).
+fn halt_debug() -> bool {
+    use std::sync::OnceLock;
+    static DBG: OnceLock<bool> = OnceLock::new();
+    *DBG.get_or_init(|| {
+        std::env::var("GBA_IRQ_DEBUG")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_seeds_boot_state() {
+        let mut cpu = Cpu::new();
+        cpu.reset(0x0800_0000);
+        assert_eq!(cpu.r[15], 0x0800_0008);
+        assert_eq!(cpu.r[13], 0x0300_7F00);
+        assert_eq!(cpu.mode(), MODE_USR);
+        assert!(cpu.cpsr & 0xC0 != 0); // IRQ/FIQ masked
+        assert!(!cpu.ime && !cpu.ei_pending && !cpu.halted);
+        assert!(cpu.sp_bank.iter().all(|&s| s == 0x0300_7FE0));
+        assert_eq!(cpu.cycles, 0);
+    }
+
+    #[test]
+    fn bank_idx_mapping() {
+        assert_eq!(Cpu::bank_idx(MODE_USR), 0);
+        assert_eq!(Cpu::bank_idx(MODE_FIQ), 1);
+        assert_eq!(Cpu::bank_idx(MODE_IRQ), 2);
+        assert_eq!(Cpu::bank_idx(MODE_SVC), 3);
+        assert_eq!(Cpu::bank_idx(MODE_ABT), 4);
+        assert_eq!(Cpu::bank_idx(MODE_UND), 5);
+        assert_eq!(Cpu::bank_idx(0x00), 0); // unknown -> slot 0
+    }
+
+    #[test]
+    fn cond_codes() {
+        let mut cpu = Cpu::new();
+        cpu.cpsr = 0; // all flags clear
+        assert!(!cpu.cond_holds(0b0000)); // EQ: z
+        assert!(cpu.cond_holds(0b0001)); // NE: !z
+        assert!(cpu.cond_holds(0b1110)); // AL always holds
+        assert!(cpu.cond_holds(0b1111)); // NV treated AL
+        cpu.set_flags(true, false, false, true);
+        assert!(cpu.cond_holds(0b0100)); // MI: n
+        assert!(cpu.cond_holds(0b1010)); // VS: n==v
+        assert!(!cpu.cond_holds(0b1011)); // VC
+    }
+
+    #[test]
+    fn parse_c_long_base0() {
+        assert_eq!(parse_c_long("19"), Some(19));
+        assert_eq!(parse_c_long("0x13"), Some(19));
+        assert_eq!(parse_c_long("0X1F"), Some(31));
+        assert_eq!(parse_c_long("025"), Some(21)); // octal
+        assert_eq!(parse_c_long("-3"), Some(-3));
+        assert_eq!(parse_c_long("  7 "), Some(7));
+        assert_eq!(parse_c_long("garbage"), None);
+    }
+
+    #[test]
+    fn data_alu_basics() {
+        // ADD carry
+        let (r, c, _) = data_alu(0b0100, 0xFFFF_FFFF, 1, false);
+        assert_eq!(r, 0);
+        assert!(c);
+        // SUB borrow
+        let (r, c, _) = data_alu(0b0010, 1, 2, true);
+        assert_eq!(r, 0xFFFF_FFFF);
+        assert!(!c);
+        // MVN
+        let (r, ..) = data_alu(0b1111, 0, 0xABCD, false);
+        assert_eq!(r, !0xABCD);
+    }
+
+    #[test]
+    fn barrel_shift_zero_keeps_carry() {
+        let (v, c) = barrel_shift(0x8000_0001, 0, 0, true);
+        assert_eq!(v, 0x8000_0001);
+        assert!(c); // gboy lesson: shift by 0 leaves carry unchanged
+        let (v, c) = barrel_shift(0x8000_0000, 2, 32, false);
+        assert_eq!(v, 0xFFFF_FFFF); // ASR >= 32
+        assert!(c);
+    }
+}

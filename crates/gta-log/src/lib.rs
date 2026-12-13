@@ -133,7 +133,7 @@ pub fn emit(level: Level, module: &str, args: fmt::Arguments) {
             let _ = write!(line, "[{}] {}: ", level.tag(), short_module(module));
         }
     }
-    let _ = write!(line, "{}\n", args);
+    let _ = writeln!(line, "{}", args);
     write_line(&line);
 }
 
