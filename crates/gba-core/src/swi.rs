@@ -35,6 +35,8 @@ impl Cpu {
             0x08 => self.svc_sqrt(),
             0x09 => self.svc_arc_tan(),
             0x0A => self.svc_arc_tan2(),
+            0x0E => self.svc_bg_affine_set(bus),
+            0x0F => self.svc_obj_affine_set(bus),
             0x0B => self.svc_cpu_set(bus),
             0x0C => self.svc_cpu_fast_set(bus),
             0x0D => self.svc_get_bios_checksum(),
@@ -657,6 +659,128 @@ impl Cpu {
         self.r[0] = angle as u32;
         self.r[3] = 0x170;
     }
+
+    // ------------------------------------------------------------------
+    // Sine LUT (shared by SWI 0x0E / 0x0F)
+    // ------------------------------------------------------------------
+    // (see SINE_LUT below -- 2.14 fixed point, indexed by theta >> 8)
+
+    // ------------------------------------------------------------------
+    // SWI 0x0E -- BgAffineSet
+    // ------------------------------------------------------------------
+    /// Build `count` background affine matrices (emibios `affine_set.s`
+    /// `swi_BGAffineSet`). Entry r0 = src (20 B/slot: s32 cx, s32 cy,
+    /// s16 dispx, s16 dispy, s16 sx, s16 sy, u16 theta, u16 pad), r1 =
+    /// dst (16 B/slot: s16 Pa, Pb, Pc, Pd, s32 startx, starty), r2 =
+    /// count. Return r0/r1 past the last source/dest slot, r3 = last Pa
+    /// as residue. Matrix (8.8 outputs, arithmetic >> 14):
+    ///   Pa = (sx*cos)>>14   Pb = -((sx*sin)>>14)
+    ///   Pc = (sy*sin)>>14   Pd = (sy*cos)>>14
+    /// with sin = SINE_LUT[theta>>8], cos = SINE_LUT[(theta>>8+64)&0xff]
+    /// (cos(i) = sin(i+64), index masked to 256 entries). The start is
+    /// the center minus the matrix applied to the display center, s32
+    /// wrapping (not clamp):
+    ///   startx = cx - (Pa*dispx + Pb*dispy)
+    ///   starty = cy - (Pc*dispx + Pd*dispy)
+    /// count == 0 is a no-op that leaves r0/r1/r3 untouched (emibios
+    /// `.bg_count0`). Store order per emibios: startx, starty, then
+    /// Pa-Pd (observable on the bus when dst overlaps src).
+    pub fn svc_bg_affine_set<B: MemBus>(&mut self, bus: &mut B) {
+        let count = self.r[2];
+        if count == 0 {
+            return;
+        }
+        let pc = self.r[15];
+        let mut s = self.r[0];
+        let mut d = self.r[1];
+        let mut last_pa: i32 = 0;
+        for _ in 0..count {
+            // Field read order per emibios: theta, then sx, sy.
+            let theta_hi = bus.read8(s.wrapping_add(17), pc, false) as u32;
+            let sin = SINE_LUT[(theta_hi & 0xff) as usize] as i32;
+            let cos = SINE_LUT[((theta_hi + 64) & 0xff) as usize] as i32;
+            let sx = bus.read16(s.wrapping_add(12), pc, false) as i16 as i32;
+            let sy = bus.read16(s.wrapping_add(14), pc, false) as i16 as i32;
+            let pa = sx.wrapping_mul(cos) >> 14;
+            let pb = (sx.wrapping_mul(sin) >> 14).wrapping_neg();
+            let pc_ = sy.wrapping_mul(sin) >> 14;
+            let pd = sy.wrapping_mul(cos) >> 14;
+            let cx = bus.read32(s, pc, false) as i32;
+            let cy = bus.read32(s.wrapping_add(4), pc, false) as i32;
+            let dispx = bus.read16(s.wrapping_add(8), pc, false) as i16 as i32;
+            let dispy = bus.read16(s.wrapping_add(10), pc, false) as i16 as i32;
+            let startx = cx
+                .wrapping_sub(pa.wrapping_mul(dispx))
+                .wrapping_sub(pb.wrapping_mul(dispy));
+            let starty = cy
+                .wrapping_sub(pc_.wrapping_mul(dispx))
+                .wrapping_sub(pd.wrapping_mul(dispy));
+            bus.write32(d.wrapping_add(8), startx as u32, pc);
+            bus.write32(d.wrapping_add(12), starty as u32, pc);
+            bus.write16(d, pa as u16, pc);
+            bus.write16(d.wrapping_add(2), pb as u16, pc);
+            bus.write16(d.wrapping_add(4), pc_ as u16, pc);
+            bus.write16(d.wrapping_add(6), pd as u16, pc);
+            last_pa = pa;
+            s = s.wrapping_add(20);
+            d = d.wrapping_add(16);
+        }
+        self.r[0] = s;
+        self.r[1] = d;
+        self.r[3] = last_pa as u32;
+    }
+
+    // ------------------------------------------------------------------
+    // SWI 0x0F -- ObjAffineSet
+    // ------------------------------------------------------------------
+    /// Build `count` object affine matrices (emibios `affine_set.s`
+    /// `swi_ObjAffineSet`). Entry r0 = src (8 B/slot: s16 sx, s16 sy,
+    /// u16 theta, u16 pad), r1 = dst (Pa, then Pb/Pc/Pd at +offset,
+    /// +2*offset, +3*offset, s16 each), r2 = count, r3 = offset in
+    /// bytes between the four params (2 = continuous, 8 = OAM-
+    /// interleaved). Return r0 = src + 8*count, r1 = dst +
+    /// 4*offset*count; r3 untouched. Matrix identical to BgAffineSet.
+    ///
+    /// emibios decrements r2 and branches signed (`subs`/`blt`), so
+    /// count is interpreted as signed: count >= 1 iterates count
+    /// times, count <= 0 is a no-op. Pathological counts with bit 31
+    /// set (0x8000_0000..0xFFFF_FFFF) would spin ~2^31+ times on the
+    /// hardware; this port treats them as no-ops (documented
+    /// divergence, unreachable from sane ROMs).
+    pub fn svc_obj_affine_set<B: MemBus>(&mut self, bus: &mut B) {
+        let count = self.r[2] as i32;
+        if count < 1 {
+            return;
+        }
+        let pc = self.r[15];
+        let offset = self.r[3];
+        let mut s = self.r[0];
+        let mut d = self.r[1];
+        for _ in 0..count {
+            // Field read order per emibios: theta, then sx, sy.
+            let theta_hi = bus.read8(s.wrapping_add(5), pc, false) as u32;
+            let sin = SINE_LUT[(theta_hi & 0xff) as usize] as i32;
+            let cos = SINE_LUT[((theta_hi + 64) & 0xff) as usize] as i32;
+            let sx = bus.read16(s, pc, false) as i16 as i32;
+            let sy = bus.read16(s.wrapping_add(2), pc, false) as i16 as i32;
+            let pa = sx.wrapping_mul(cos) >> 14;
+            let pb = (sx.wrapping_mul(sin) >> 14).wrapping_neg();
+            let pc_ = sy.wrapping_mul(sin) >> 14;
+            let pd = sy.wrapping_mul(cos) >> 14;
+            bus.write16(d, pa as u16, pc);
+            d = d.wrapping_add(offset);
+            bus.write16(d, pb as u16, pc);
+            d = d.wrapping_add(offset);
+            bus.write16(d, pc_ as u16, pc);
+            d = d.wrapping_add(offset);
+            bus.write16(d, pd as u16, pc);
+            d = d.wrapping_add(offset);
+            s = s.wrapping_add(8);
+        }
+        self.r[0] = s;
+        self.r[1] = d;
+        // r3 (offset) untouched per emibios contract.
+    }
 }
 
 /// Exact floor(sqrt(n)) for u32 -- bit-by-bit restoring square root, the
@@ -699,3 +823,44 @@ fn arctan_poly(x: i32) -> (i32, i32, i32) {
 
 
 
+
+/// emibios/retail BIOS sine LUT: `sine_lut[n] = trunc(16384 * sin(2*pi*n/256))`
+/// for n = 0..256, 2.14 fixed point (1.0 = 0x4000), indexed by the high byte
+/// of the u16 angle (theta >> 8, low byte ignored); cos(i) = sin(i+64) with the
+/// index masked to 256 entries. Generated from the emibios generator formula
+/// (`tools/gen/sine_lut.zig`) and verified byte-identical (all 256 entries)
+/// against the retail BIOS sine table at offset 0x153C of gba_bios.bin.
+pub const SINE_LUT: [i16; 256] = [
+    0, 402, 803, 1205, 1605, 2005, 2404, 2801,
+    3196, 3589, 3980, 4369, 4756, 5139, 5519, 5896,
+    6269, 6639, 7005, 7366, 7723, 8075, 8423, 8765,
+    9102, 9434, 9759, 10079, 10393, 10701, 11002, 11297,
+    11585, 11866, 12139, 12406, 12665, 12916, 13159, 13395,
+    13622, 13842, 14053, 14255, 14449, 14634, 14810, 14978,
+    15136, 15286, 15426, 15557, 15678, 15790, 15892, 15985,
+    16069, 16142, 16206, 16260, 16305, 16339, 16364, 16379,
+    16384, 16379, 16364, 16339, 16305, 16260, 16206, 16142,
+    16069, 15985, 15892, 15790, 15678, 15557, 15426, 15286,
+    15136, 14978, 14810, 14634, 14449, 14255, 14053, 13842,
+    13622, 13395, 13159, 12916, 12665, 12406, 12139, 11866,
+    11585, 11297, 11002, 10701, 10393, 10079, 9759, 9434,
+    9102, 8765, 8423, 8075, 7723, 7366, 7005, 6639,
+    6269, 5896, 5519, 5139, 4756, 4369, 3980, 3589,
+    3196, 2801, 2404, 2005, 1605, 1205, 803, 402,
+    0, -402, -803, -1205, -1605, -2005, -2404, -2801,
+    -3196, -3589, -3980, -4369, -4756, -5139, -5519, -5896,
+    -6269, -6639, -7005, -7366, -7723, -8075, -8423, -8765,
+    -9102, -9434, -9759, -10079, -10393, -10701, -11002, -11297,
+    -11585, -11866, -12139, -12406, -12665, -12916, -13159, -13395,
+    -13622, -13842, -14053, -14255, -14449, -14634, -14810, -14978,
+    -15136, -15286, -15426, -15557, -15678, -15790, -15892, -15985,
+    -16069, -16142, -16206, -16260, -16305, -16339, -16364, -16379,
+    -16384, -16379, -16364, -16339, -16305, -16260, -16206, -16142,
+    -16069, -15985, -15892, -15790, -15678, -15557, -15426, -15286,
+    -15136, -14978, -14810, -14634, -14449, -14255, -14053, -13842,
+    -13622, -13395, -13159, -12916, -12665, -12406, -12139, -11866,
+    -11585, -11297, -11002, -10701, -10393, -10079, -9759, -9434,
+    -9102, -8765, -8423, -8075, -7723, -7366, -7005, -6639,
+    -6269, -5896, -5519, -5139, -4756, -4369, -3980, -3589,
+    -3196, -2801, -2404, -2005, -1605, -1205, -803, -402,
+];
