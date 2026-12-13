@@ -2,7 +2,10 @@ use gba_core::machine::{Machine, SavOpts};
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let mut m = Machine::new();
-    let sav = SavOpts { path: "/dev/null".into(), ..Default::default() };
+    let sav = SavOpts {
+        path: "/dev/null".into(),
+        ..Default::default()
+    };
     assert!(m.boot(&a[1], &sav));
     m.run_to_cycle(600 * 280_896, 0);
     let (r4, r5, r6, r7, r8, sp, lr, pc) = {

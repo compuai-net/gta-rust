@@ -29,7 +29,13 @@ const SENTINEL: u32 = 0xDEAD_BEEF;
 
 fn run_one(rom: &str, label: &str) -> Result<(), String> {
     let mut m = Machine::new();
-    if !m.boot(rom, &SavOpts { path: "/dev/null".into(), ..Default::default() }) {
+    if !m.boot(
+        rom,
+        &SavOpts {
+            path: "/dev/null".into(),
+            ..Default::default()
+        },
+    ) {
         return Err(format!("{label}: boot failed"));
     }
     // The suite finishes in a few thousand cycles; 2 frames is generous.
@@ -48,7 +54,9 @@ fn run_one(rom: &str, label: &str) -> Result<(), String> {
         ));
     }
     if first != 0xFFFF_FFFF {
-        return Err(format!("{label}: fail count 0 but first-fail index {first:#X}"));
+        return Err(format!(
+            "{label}: fail count 0 but first-fail index {first:#X}"
+        ));
     }
     Ok(())
 }

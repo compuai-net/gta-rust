@@ -10,7 +10,6 @@
 //! Case 17 (MAX32 / -1) guards a table-authoring trap: the expected
 //! quotient is -0x7FFFFFFF = 0x80000001, NOT NEG(MAX32) (which is
 //! 0x7FFFFFFF and would pass vacuously).
-use gba_core::machine::Machine;
 
 const CASES: &[(i32, i32, u32, u32)] = &[
     (7, 2, 3, 1),

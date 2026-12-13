@@ -21,13 +21,17 @@ const SENT: u8 = 0xAB;
 const GUARD: usize = 16;
 
 fn put_bytes(b: &mut TestBus, addr: u32, data: &[u8]) {
-    for (i, &v) in data.iter().enumerate() { b.write8(addr + i as u32, v, 0); }
+    for (i, &v) in data.iter().enumerate() {
+        b.write8(addr + i as u32, v, 0);
+    }
 }
 fn get_bytes(b: &mut TestBus, addr: u32, n: usize) -> Vec<u8> {
     (0..n).map(|i| b.read8(addr + i as u32, 0, false)).collect()
 }
 fn paint(b: &mut TestBus, addr: u32, n: usize) {
-    for i in 0..n { b.write8(addr + i as u32, SENT, 0); }
+    for i in 0..n {
+        b.write8(addr + i as u32, SENT, 0);
+    }
 }
 
 /// Port of codec.zig `bitUnpackInfo`: { u16 src_len; u8 src_width; u8 dest_width; u32 data_offset }.
@@ -77,14 +81,31 @@ fn check_case(src: &[u8], sw: u8, dw: u8, offset: u32) {
     let span = expected.len() + GUARD;
     paint(b, DST, span);
     let mut cpu = Cpu::default();
-    cpu.r[0] = SRC; cpu.r[1] = DST; cpu.r[2] = INFO;
+    cpu.r[0] = SRC;
+    cpu.r[1] = DST;
+    cpu.r[2] = INFO;
     cpu.svc_bit_unpack(b);
     let stored = cpu.r[1].wrapping_sub(DST) as usize;
-    assert_eq!(stored, expected.len(), "stored len sw={sw} dw={dw} off={offset:#X}");
+    assert_eq!(
+        stored,
+        expected.len(),
+        "stored len sw={sw} dw={dw} off={offset:#X}"
+    );
     let got = get_bytes(b, DST, span);
-    assert_eq!(&got[..expected.len()], &expected[..], "bitunpack sw={sw} dw={dw} off={offset:#X}");
-    assert!(got[expected.len()..].iter().all(|&x| x == SENT), "guard region sw={sw} dw={dw}");
-    assert_eq!(cpu.r[0], SRC + src.len() as u32, "r0 = src + src_len sw={sw} dw={dw}");
+    assert_eq!(
+        &got[..expected.len()],
+        &expected[..],
+        "bitunpack sw={sw} dw={dw} off={offset:#X}"
+    );
+    assert!(
+        got[expected.len()..].iter().all(|&x| x == SENT),
+        "guard region sw={sw} dw={dw}"
+    );
+    assert_eq!(
+        cpu.r[0],
+        SRC + src.len() as u32,
+        "r0 = src + src_len sw={sw} dw={dw}"
+    );
 }
 
 #[test]
@@ -133,9 +154,14 @@ fn bitunpack_guard_bios_src() {
     put_bytes(b, INFO, &info);
     paint(b, DST, 64);
     let mut cpu = Cpu::default();
-    cpu.r[0] = 0x0100_0000; cpu.r[1] = DST; cpu.r[2] = INFO;
+    cpu.r[0] = 0x0100_0000;
+    cpu.r[1] = DST;
+    cpu.r[2] = INFO;
     cpu.svc_bit_unpack(b);
-    assert!(get_bytes(b, DST, 64).iter().all(|&x| x == SENT), "guard nowrite");
+    assert!(
+        get_bytes(b, DST, 64).iter().all(|&x| x == SENT),
+        "guard nowrite"
+    );
     assert_eq!(cpu.r[0], 0x0100_0000, "guard r0 = src");
 }
 
@@ -148,9 +174,14 @@ fn bitunpack_len0_nowrite() {
     put_bytes(b, INFO, &info);
     paint(b, DST, 8);
     let mut cpu = Cpu::default();
-    cpu.r[0] = SRC; cpu.r[1] = DST; cpu.r[2] = INFO;
+    cpu.r[0] = SRC;
+    cpu.r[1] = DST;
+    cpu.r[2] = INFO;
     cpu.svc_bit_unpack(b);
-    assert!(get_bytes(b, DST, 8).iter().all(|&x| x == SENT), "len0 nowrite");
+    assert!(
+        get_bytes(b, DST, 8).iter().all(|&x| x == SENT),
+        "len0 nowrite"
+    );
     assert_eq!(cpu.r[0], SRC, "len0 r0 = src");
 }
 
@@ -165,7 +196,9 @@ fn bitunpack_svc_call_dispatch() {
     put_bytes(b, INFO, &info);
     paint(b, DST, expected.len() + GUARD);
     let mut cpu = Cpu::default();
-    cpu.r[0] = SRC; cpu.r[1] = DST; cpu.r[2] = INFO;
+    cpu.r[0] = SRC;
+    cpu.r[1] = DST;
+    cpu.r[2] = INFO;
     cpu.svc_call(0x10, b);
     let got = get_bytes(b, DST, expected.len());
     assert_eq!(&got, &expected[..], "svc_call 0x10 dispatch");

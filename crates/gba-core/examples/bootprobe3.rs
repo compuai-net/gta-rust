@@ -20,7 +20,10 @@ fn main() {
 
     let mut m = Machine::new();
     assert!(m.load_bios(bios), "bios load failed");
-    let sav = SavOpts { path: "/dev/null".into(), ..Default::default() };
+    let sav = SavOpts {
+        path: "/dev/null".into(),
+        ..Default::default()
+    };
     assert!(m.boot(rom, &sav), "boot failed");
 
     let log: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
@@ -35,17 +38,30 @@ fn main() {
             if mt.is_write && (0x0400_00B0..0x0400_00E0).contains(&a0) {
                 c[2] += 1;
                 if c[2] <= 400 {
-                    log.borrow_mut().push(format!("  DMW  a={:08x} v={:08x} sz={} pc={:08x}", a0, mt.val, mt.size, mt.pc));
+                    log.borrow_mut().push(format!(
+                        "  DMW  a={:08x} v={:08x} sz={} pc={:08x}",
+                        a0, mt.val, mt.size, mt.pc
+                    ));
                 }
             } else if mt.is_write && a0 == 0x0400_0010 {
                 c[4] += 1;
                 if c[4] <= 60 {
-                    log.borrow_mut().push(format!("  HOFS a={:08x} v={:04x} pc={:08x}", a0, mt.val & 0xFFFF, mt.pc));
+                    log.borrow_mut().push(format!(
+                        "  HOFS a={:08x} v={:04x} pc={:08x}",
+                        a0,
+                        mt.val & 0xFFFF,
+                        mt.pc
+                    ));
                 }
             } else if mt.is_write && (0x0500_0000..0x0500_0006).contains(&a0) {
                 c[3] += 1;
                 if c[3] <= 60 {
-                    log.borrow_mut().push(format!("  PALW a={:08x} v={:04x} pc={:08x}", a0, mt.val & 0xFFFF, mt.pc));
+                    log.borrow_mut().push(format!(
+                        "  PALW a={:08x} v={:04x} pc={:08x}",
+                        a0,
+                        mt.val & 0xFFFF,
+                        mt.pc
+                    ));
                 }
             }
             cnt.set(c);
@@ -76,16 +92,51 @@ fn main() {
             .map(|i| format!("{:04x}", m.bus.read16(0x0500_0000 + i as u32 * 2, 0, false)))
             .collect();
         writeln!(txt, "== frame {} (cycles={})", f, m.cpu.cycles).unwrap();
-        writeln!(txt, "  r15={:08x} r7={:08x} r13={:08x} ime={}", m.cpu.r[15], m.cpu.r[7], m.cpu.r[13], m.cpu.ime).unwrap();
+        writeln!(
+            txt,
+            "  r15={:08x} r7={:08x} r13={:08x} ime={}",
+            m.cpu.r[15], m.cpu.r[7], m.cpu.r[13], m.cpu.ime
+        )
+        .unwrap();
         writeln!(txt, "  MB_FLAG={:02x} KEYINPUT={:04x}", mb, kin).unwrap();
-        writeln!(txt, "  DISPCNT={:04x} VCOUNT={} BG0HOFS={:04x}", rd16(&mut m, 0x0400_0000), rd16(&mut m, 0x0400_0006), rd16(&mut m, 0x0400_0010)).unwrap();
-        writeln!(txt, "  DMA0 SAD={:08x} DAD={:08x} CNT_L={} CNT_H={:04x}", rd32(&mut m, 0x0400_00B0), rd32(&mut m, 0x0400_00B4), rd16(&mut m, 0x0400_00B8), rd16(&mut m, 0x0400_00BA)).unwrap();
-        writeln!(txt, "  DMA3 SAD={:08x} DAD={:08x} CNT_L={} CNT_H={:04x}", rd32(&mut m, 0x0400_00D4), rd32(&mut m, 0x0400_00D8), rd16(&mut m, 0x0400_00DC), rd16(&mut m, 0x0400_00DE)).unwrap();
-        writeln!(txt, "  PAL[0..4]={} TMAP nz={} {}", pal0.join(","), tmap_nz, tmap_first).unwrap();
+        writeln!(
+            txt,
+            "  DISPCNT={:04x} VCOUNT={} BG0HOFS={:04x}",
+            rd16(&mut m, 0x0400_0000),
+            rd16(&mut m, 0x0400_0006),
+            rd16(&mut m, 0x0400_0010)
+        )
+        .unwrap();
+        writeln!(
+            txt,
+            "  DMA0 SAD={:08x} DAD={:08x} CNT_L={} CNT_H={:04x}",
+            rd32(&mut m, 0x0400_00B0),
+            rd32(&mut m, 0x0400_00B4),
+            rd16(&mut m, 0x0400_00B8),
+            rd16(&mut m, 0x0400_00BA)
+        )
+        .unwrap();
+        writeln!(
+            txt,
+            "  DMA3 SAD={:08x} DAD={:08x} CNT_L={} CNT_H={:04x}",
+            rd32(&mut m, 0x0400_00D4),
+            rd32(&mut m, 0x0400_00D8),
+            rd16(&mut m, 0x0400_00DC),
+            rd16(&mut m, 0x0400_00DE)
+        )
+        .unwrap();
+        writeln!(
+            txt,
+            "  PAL[0..4]={} TMAP nz={} {}",
+            pal0.join(","),
+            tmap_nz,
+            tmap_first
+        )
+        .unwrap();
         // framebuffer PNG
         let mut fb = Vec::with_capacity(240 * 160 * 3);
         for &w in m.fb() {
-            let r = ((w >> 0) & 0x1f) as u8;
+            let r = (w & 0x1f) as u8;
             let g = ((w >> 5) & 0x1f) as u8;
             let b = ((w >> 10) & 0x1f) as u8;
             fb.push(r << 3 | r >> 2);

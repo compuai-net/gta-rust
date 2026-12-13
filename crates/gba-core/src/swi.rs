@@ -48,6 +48,9 @@ impl Cpu {
             0x11 => self.svc_lz77_uncomp_wram(bus),
             0x12 => self.svc_lz77_uncomp_vram(bus),
             0x10 => self.svc_bit_unpack(bus),
+            0x13 => self.svc_huff_uncomp(bus),
+            0x19 => self.svc_sound_bias(bus),
+            0x1F => self.svc_midi_key2_freq(bus),
             _ => {} // unimplemented SWI: no-op
         }
     }
@@ -180,17 +183,21 @@ impl Cpu {
             // Residual: word[1] of the last 8-word block (emibios ldmia maps
             // block words 0..7 onto r2..r9, so r3 holds block word 1). Not
             // ROM-pinned; documented for parity with the asm register map.
-            self.r[3] = bus.read32(dst.wrapping_add(bytes).wrapping_sub(32).wrapping_add(4), self.r[15], false);
+            self.r[3] = bus.read32(
+                dst.wrapping_add(bytes).wrapping_sub(32).wrapping_add(4),
+                self.r[15],
+                false,
+            );
         }
     }
 
     // ------------------------------------------------------------------
     // SWI 0x16 / 0x17 / 0x18 -- Diff unfilters (prefix-difference inverse)
     // ------------------------------------------------------------------
-    /// Source layout (all three): a 32-bit header word at `src` whose bits
-    /// 8-31 hold the data size in bytes (bits 0-7 are a format tag), then the
-    /// diff stream at src+4. Mirrors emibios `diff.s` + the Zig
-    /// `DiffUnFilter` vectors (codec.diff8 / codec.diff16).
+    // Source layout (all three): a 32-bit header word at `src` whose bits
+    // 8-31 hold the data size in bytes (bits 0-7 are a format tag), then the
+    // diff stream at src+4. Mirrors emibios `diff.s` + the Zig
+    // `DiffUnFilter` vectors (codec.diff8 / codec.diff16).
 
     /// SWI 0x16 Diff8bitUnfilterWrite8bit (WRAM): byte diffs, byte writes.
     /// out[i] = (out[i-1] + diff[i]) & 0xff, prev = 0 (wrapping, not clamp).
@@ -271,7 +278,11 @@ impl Cpu {
         let mut prev: u16 = 0;
         let mut r3_val: u32 = 0xBA4;
         for i in 0..nhw {
-            let d = bus.read16(src.wrapping_add(4).wrapping_add(i.wrapping_mul(2)), self.r[15], false);
+            let d = bus.read16(
+                src.wrapping_add(4).wrapping_add(i.wrapping_mul(2)),
+                self.r[15],
+                false,
+            );
             prev = prev.wrapping_add(d);
             bus.write16(dst.wrapping_add(i.wrapping_mul(2)), prev, self.r[15]);
             if i >= 1 {
@@ -331,7 +342,10 @@ impl Cpu {
         let src = self.r[0];
         let dst = self.r[1];
         let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
-        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+        if size == 0
+            || (src & SRC_REGION_MASK) == 0
+            || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0
+        {
             self.r[0] = src.wrapping_add(4);
             self.r[3] = 0x170;
             return;
@@ -353,7 +367,10 @@ impl Cpu {
         let src = self.r[0];
         let dst = self.r[1];
         let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
-        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+        if size == 0
+            || (src & SRC_REGION_MASK) == 0
+            || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0
+        {
             self.r[0] = src.wrapping_add(4);
             self.r[3] = 0x170;
             return;
@@ -442,7 +459,10 @@ impl Cpu {
         let src = self.r[0];
         let dst = self.r[1];
         let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
-        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+        if size == 0
+            || (src & SRC_REGION_MASK) == 0
+            || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0
+        {
             self.r[0] = src.wrapping_add(4);
             self.r[3] = 0x170;
             return;
@@ -470,7 +490,10 @@ impl Cpu {
         let src = self.r[0];
         let dst = self.r[1];
         let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
-        if size == 0 || (src & SRC_REGION_MASK) == 0 || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0 {
+        if size == 0
+            || (src & SRC_REGION_MASK) == 0
+            || ((src.wrapping_add(size)) & SRC_REGION_MASK) == 0
+        {
             self.r[0] = src.wrapping_add(4);
             self.r[3] = 0x170;
             return;
@@ -485,7 +508,6 @@ impl Cpu {
         self.r[1] = dst.wrapping_add(pairs as u32 * 2);
         self.r[3] = 0x170;
     }
-
 
     // ------------------------------------------------------------------
     // SWI 0x10 -- BitUnpack
@@ -522,7 +544,7 @@ impl Cpu {
         let dw32 = dw as u32;
         let smask = (1u32).wrapping_shl(sw32) - 1;
         let src_end = src.wrapping_add(src_len);
-        let units = if sw32 == 0 { 0 } else { 8 / sw32 };
+        let units = 8u32.checked_div(sw32).unwrap_or(0);
         let mut word: u32 = 0;
         let mut bp: u32 = 0;
         let mut sp = src;
@@ -532,7 +554,11 @@ impl Cpu {
             sp = sp.wrapping_add(1);
             for k in 0..units {
                 let v = (byte >> (k * sw32)) & smask;
-                let o = if v != 0 || zero != 0 { v.wrapping_add(offset) } else { 0 };
+                let o = if v != 0 || zero != 0 {
+                    v.wrapping_add(offset)
+                } else {
+                    0
+                };
                 word |= o << bp;
                 bp += dw32;
                 if bp == 32 {
@@ -546,7 +572,6 @@ impl Cpu {
         self.r[0] = src_end;
         self.r[1] = dp;
     }
-
 
     // ------------------------------------------------------------------
     // SWI 0x07 -- DivArm
@@ -625,9 +650,17 @@ impl Cpu {
         let x = self.r[0] as i32;
         let y = self.r[1] as i32;
         let angle: i32 = if y == 0 {
-            if x < 0 { 0x8000 } else { 0 }
+            if x < 0 {
+                0x8000
+            } else {
+                0
+            }
         } else if x == 0 {
-            if y < 0 { 0xc000 } else { 0x4000 }
+            if y < 0 {
+                0xc000
+            } else {
+                0x4000
+            }
         } else {
             let xa = x.unsigned_abs();
             let ya = y.unsigned_abs();
@@ -781,6 +814,216 @@ impl Cpu {
         self.r[1] = d;
         // r3 (offset) untouched per emibios contract.
     }
+
+    // ------------------------------------------------------------------
+    // SWI 0x13 -- HuffUnCompReadNormalWrite8bit
+    // ------------------------------------------------------------------
+    /// Decompresses a Huffman stream with 4-bit or 8-bit symbols. Entry:
+    /// r0 = source: 32-bit header (bits 0-3 = symbol bit-width 4/8,
+    /// bits 8-31 = size in bytes), then a u8 tree size, the tree, then the
+    /// bitstream (32-bit words, MSB = first bit); r1 = destination (32-bit
+    /// aligned). Return: r0 = bitstream ptr after the last word read,
+    /// r1 = dst + round_up(size, 4), r3 = last word written; size 0 writes
+    /// nothing and leaves r0 = src, r3 = the header word. A source in the
+    /// BIOS region (SRC_REGION_MASK clear on src+4 or src+4+size) leaves
+    /// the destination untouched (r0 = original src, r1/r2/r3 pass through;
+    /// the size check runs BEFORE the guard, so a size-0 BIOS-region source
+    /// takes the done0 path). Output is written in whole 32-bit words: the
+    /// size rounds up to a word and decoding keeps consuming (zero) padding
+    /// bits to fill the last word. Tree root at src+5; from a node at
+    /// address A with offset field o: child0 = (A & ~1) + 2*o + 2,
+    /// child1 = child0 + 1, node bit 7/6 marks child0/child1 as data nodes,
+    /// and the bitstream bit selects child0 (0) / child1 (1). Mirrors
+    /// emibios `src/swi/decompression/huff.s` (`swi_HuffUnCompReadNormal`)
+    /// and the Zig `swi_huff_test.zig` vectors.
+    pub fn svc_huff_uncomp<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let pc = self.r[15];
+        // Header + tree-size byte first (huff.s reads both before the size
+        // check and the guard).
+        let header = bus.read32(src, pc, false);
+        let tsz = bus.read8(src.wrapping_add(4), pc, false) as u32;
+        let size = header >> 8;
+        if size == 0 {
+            // done0: r0 = src, r3 = header word; r1 untouched.
+            self.r[0] = src;
+            self.r[3] = header;
+            return;
+        }
+        // Dual source region guard (src+4 and src+4+size): rejected sources
+        // leave r1/r2/r3 unchanged and restore r0 to the ORIGINAL src.
+        if (src.wrapping_add(4) & SRC_REGION_MASK) == 0
+            || (src.wrapping_add(4).wrapping_add(size) & SRC_REGION_MASK) == 0
+        {
+            self.r[0] = src;
+            return;
+        }
+        let width = header & 0xF; // 8 (or 4); anything but 4 runs the 8-bit path
+        let root = src.wrapping_add(5);
+        // Bitstream starts after the tsz byte + the 2*(tsz+1) tree-region
+        // bytes (huff.s: add r0, r0, r10, lsl #1 with r0 = src+4).
+        let mut bs = src.wrapping_add(4).wrapping_add((tsz + 1) * 2);
+        // Symbol count: round_up(size, 4); 4-bit symbols are nibbles, so the
+        // count doubles (two symbols per output byte).
+        let rounded = (size + 3) & !3u32;
+        let remaining = if width == 4 { rounded * 2 } else { rounded };
+        let per_word = if width == 4 { 8 } else { 4 }; // symbols per output word
+        let out_shift = if width == 4 { 4 } else { 8 }; // pack shift (huff.s uses fixed #4/#8)
+        let mut word = bus.read32(bs, pc, false);
+        bs = bs.wrapping_add(4);
+        let mut bits: u32 = 32; // bits left in `word` (a word = 32 walk steps)
+        let mut out: u32 = 0; // accumulator; the top `out_shift` bits get each symbol
+        let mut d = dst;
+        let mut done: u32 = 0;
+        while done < remaining {
+            // One tree step per bitstream bit: descend (internal node) or
+            // resolve (leaf). The node resets to the root per symbol.
+            let mut node = root;
+            loop {
+                if bits == 0 {
+                    word = bus.read32(bs, pc, false);
+                    bs = bs.wrapping_add(4);
+                    bits = 32;
+                }
+                let bit = word.wrapping_shr(31); // MSB-first
+                word = word.wrapping_shl(1);
+                bits -= 1;
+                let nb = bus.read8(node, pc, false);
+                let o = (nb & 0x3F) as u32;
+                // child0 = (node & ~1) + 2*o + 2; the bit selects child0/1.
+                let child = (node & !1u32)
+                    .wrapping_add(2)
+                    .wrapping_add(o * 2)
+                    .wrapping_add(bit);
+                let leaf = if bit == 0 { nb & 0x80 } else { nb & 0x40 };
+                if leaf == 0 {
+                    node = child; // internal node: keep walking
+                    continue;
+                }
+                // Leaf: the symbol byte sits at the selected child address.
+                let sym = bus.read8(child, pc, false) as u32;
+                out = (out >> out_shift) | (sym << (32 - width));
+                done += 1;
+                if done.is_multiple_of(per_word) && done < remaining {
+                    // Mid-word boundary store (huff.s streq at .h8_top).
+                    bus.write32(d, out, pc);
+                    d = d.wrapping_add(4);
+                }
+                break;
+            }
+        }
+        // Final word: unconditional store (huff.s .huff_last8/.huff_last4).
+        bus.write32(d, out, pc);
+        self.r[0] = bs; // bitstream ptr after the last word read
+        self.r[1] = dst.wrapping_add(rounded);
+        self.r[3] = out;
+    }
+
+    // ------------------------------------------------------------------
+    // SWI 0x19 -- SoundBias
+    // ------------------------------------------------------------------
+    /// Ramp the SOUNDBIAS (0x04000004, bias field bits 1-9, bit 0 unused)
+    /// toward a target level at two register units per step. Entry: r0 =
+    /// target select (0 picks bias target 0x000, nonzero picks 0x200);
+    /// r1 = delay count, ignored on GBA. Return: r1 = the final SOUNDBIAS
+    /// value; r0/r3 are handler scratch, r2 preserved. Target 0x200 only
+    /// ramps up (a start at or above it is left alone, register untouched);
+    /// target 0x000 ramps down from any start. Mirrors emibios
+    /// `src/swi/audio/sound_bias.s` and the Zig `SoundBias` vectors.
+    pub fn svc_sound_bias<B: MemBus>(&mut self, bus: &mut B) {
+        const REG_SOUNDBIAS: u32 = 0x0400_0004;
+        let pc = self.r[15];
+        let mut cur = bus.read16(REG_SOUNDBIAS, pc, false);
+        cur &= !1; // clear bit 0 (unused); walk parity preserved
+                   // Upper bits kept, field bits 0-9 cleared -- the handler's ceiling
+                   // for the down-ramp and the base for the up-ramp target.
+        let mut target = (cur >> 10) << 10;
+        if self.r[0] != 0 {
+            target |= 0x200;
+            while cur < target {
+                cur = cur.wrapping_add(2);
+                bus.write16(REG_SOUNDBIAS, cur, pc);
+            }
+        } else {
+            while cur > target {
+                cur = cur.wrapping_sub(2);
+                bus.write16(REG_SOUNDBIAS, cur, pc);
+            }
+        }
+        self.r[1] = cur as u32;
+    }
+
+    // ------------------------------------------------------------------
+    // SWI 0x1F -- MidiKey2Freq
+    // ------------------------------------------------------------------
+    /// Convert a MIDI key plus fine adjustment (256ths of a semitone) to a
+    /// SoundChannel frequency. Entry: r0 = WaveData* (only `freq` at
+    /// [r0+4] is read), r1 = MIDI key, r2 = fine adjust. Return: r0 =
+    /// frequency (high word of freq * mult); r1/r3 are handler scratch,
+    /// r2 and r4-r8 preserved. Keys above 178 clamp to (key = 178,
+    /// fine = 255). Equal-tempered ratio table mk_freqtable[n] =
+    /// round(2^(n/12) * 2^30), n = 0..12, prescaled per octave; linear
+    /// interpolation between semitone n and n+1 (narrow 32-bit product for
+    /// octave < 11, wide 64-bit product for octave >= 11). Mirrors emibios
+    /// `src/swi/audio/midi_key2freq.s` and the Zig `MidiKey2Freq` vectors.
+    pub fn svc_midi_key2_freq<B: MemBus>(&mut self, bus: &mut B) {
+        const MK_FREQTABLE: [u32; 13] = [
+            1_073_741_824,
+            1_137_589_835,
+            1_205_234_447,
+            1_276_901_417,
+            1_352_829_926,
+            1_433_273_380,
+            1_518_500_250,
+            1_608_794_973,
+            1_704_458_901,
+            1_805_811_301,
+            1_913_190_429,
+            2_026_954_652,
+            2_147_483_648,
+        ];
+        let pc = self.r[15];
+        let freq = bus.read32(self.r[0].wrapping_add(4), pc, false);
+        let mut key = self.r[1];
+        let mut fine = self.r[2];
+        if key > 178 {
+            key = 178;
+            fine = 255;
+        }
+        // octave = (key * 5462) >> 16 (the handler's division-by-12 trick;
+        // 178 * 5462 = 972236 fits u32); semitone = key - octave * 12.
+        let octave = (key * 5462) >> 16;
+        let semitone = (key - octave * 12) as usize;
+        let t0 = MK_FREQTABLE[semitone];
+        let t1 = MK_FREQTABLE[semitone + 1];
+        // Prescale: octave <= 13 -> >> (13 - octave); octave 14 -> << 1
+        // (key <= 178 caps the octave at 14).
+        let (m0, m1) = if octave <= 13 {
+            let sh = 13 - octave;
+            (t0 >> sh, t1 >> sh)
+        } else {
+            (t0 << 1, t1 << 1)
+        };
+        // Linear interpolation between the two prescaled ratios.
+        let mult = if fine == 0 {
+            m0
+        } else {
+            let d = m1.wrapping_sub(m0);
+            if octave >= 11 {
+                // Wide: full 64-bit product, shifted right 8, truncated.
+                let prod = (d as u64) * (fine as u64);
+                m0.wrapping_add((prod >> 8) as u32)
+            } else {
+                // Narrow: 32-bit wrapping product (documented precision
+                // loss for high octaves is intentional in the handler).
+                m0.wrapping_add(d.wrapping_mul(fine) >> 8)
+            }
+        };
+        // Result = high word of the 64-bit freq * mult product.
+        let prod = (freq as u64) * (mult as u64);
+        self.r[0] = (prod >> 32) as u32;
+    }
 }
 
 /// Exact floor(sqrt(n)) for u32 -- bit-by-bit restoring square root, the
@@ -821,9 +1064,6 @@ fn arctan_poly(x: i32) -> (i32, i32, i32) {
     (angle, a, b)
 }
 
-
-
-
 /// emibios/retail BIOS sine LUT: `sine_lut[n] = trunc(16384 * sin(2*pi*n/256))`
 /// for n = 0..256, 2.14 fixed point (1.0 = 0x4000), indexed by the high byte
 /// of the u16 angle (theta >> 8, low byte ignored); cos(i) = sin(i+64) with the
@@ -831,36 +1071,24 @@ fn arctan_poly(x: i32) -> (i32, i32, i32) {
 /// (`tools/gen/sine_lut.zig`) and verified byte-identical (all 256 entries)
 /// against the retail BIOS sine table at offset 0x153C of gba_bios.bin.
 pub const SINE_LUT: [i16; 256] = [
-    0, 402, 803, 1205, 1605, 2005, 2404, 2801,
-    3196, 3589, 3980, 4369, 4756, 5139, 5519, 5896,
-    6269, 6639, 7005, 7366, 7723, 8075, 8423, 8765,
-    9102, 9434, 9759, 10079, 10393, 10701, 11002, 11297,
-    11585, 11866, 12139, 12406, 12665, 12916, 13159, 13395,
-    13622, 13842, 14053, 14255, 14449, 14634, 14810, 14978,
-    15136, 15286, 15426, 15557, 15678, 15790, 15892, 15985,
-    16069, 16142, 16206, 16260, 16305, 16339, 16364, 16379,
-    16384, 16379, 16364, 16339, 16305, 16260, 16206, 16142,
-    16069, 15985, 15892, 15790, 15678, 15557, 15426, 15286,
-    15136, 14978, 14810, 14634, 14449, 14255, 14053, 13842,
-    13622, 13395, 13159, 12916, 12665, 12406, 12139, 11866,
-    11585, 11297, 11002, 10701, 10393, 10079, 9759, 9434,
-    9102, 8765, 8423, 8075, 7723, 7366, 7005, 6639,
-    6269, 5896, 5519, 5139, 4756, 4369, 3980, 3589,
-    3196, 2801, 2404, 2005, 1605, 1205, 803, 402,
-    0, -402, -803, -1205, -1605, -2005, -2404, -2801,
-    -3196, -3589, -3980, -4369, -4756, -5139, -5519, -5896,
-    -6269, -6639, -7005, -7366, -7723, -8075, -8423, -8765,
-    -9102, -9434, -9759, -10079, -10393, -10701, -11002, -11297,
-    -11585, -11866, -12139, -12406, -12665, -12916, -13159, -13395,
-    -13622, -13842, -14053, -14255, -14449, -14634, -14810, -14978,
-    -15136, -15286, -15426, -15557, -15678, -15790, -15892, -15985,
-    -16069, -16142, -16206, -16260, -16305, -16339, -16364, -16379,
-    -16384, -16379, -16364, -16339, -16305, -16260, -16206, -16142,
-    -16069, -15985, -15892, -15790, -15678, -15557, -15426, -15286,
-    -15136, -14978, -14810, -14634, -14449, -14255, -14053, -13842,
-    -13622, -13395, -13159, -12916, -12665, -12406, -12139, -11866,
-    -11585, -11297, -11002, -10701, -10393, -10079, -9759, -9434,
-    -9102, -8765, -8423, -8075, -7723, -7366, -7005, -6639,
-    -6269, -5896, -5519, -5139, -4756, -4369, -3980, -3589,
-    -3196, -2801, -2404, -2005, -1605, -1205, -803, -402,
+    0, 402, 803, 1205, 1605, 2005, 2404, 2801, 3196, 3589, 3980, 4369, 4756, 5139, 5519, 5896,
+    6269, 6639, 7005, 7366, 7723, 8075, 8423, 8765, 9102, 9434, 9759, 10079, 10393, 10701, 11002,
+    11297, 11585, 11866, 12139, 12406, 12665, 12916, 13159, 13395, 13622, 13842, 14053, 14255,
+    14449, 14634, 14810, 14978, 15136, 15286, 15426, 15557, 15678, 15790, 15892, 15985, 16069,
+    16142, 16206, 16260, 16305, 16339, 16364, 16379, 16384, 16379, 16364, 16339, 16305, 16260,
+    16206, 16142, 16069, 15985, 15892, 15790, 15678, 15557, 15426, 15286, 15136, 14978, 14810,
+    14634, 14449, 14255, 14053, 13842, 13622, 13395, 13159, 12916, 12665, 12406, 12139, 11866,
+    11585, 11297, 11002, 10701, 10393, 10079, 9759, 9434, 9102, 8765, 8423, 8075, 7723, 7366, 7005,
+    6639, 6269, 5896, 5519, 5139, 4756, 4369, 3980, 3589, 3196, 2801, 2404, 2005, 1605, 1205, 803,
+    402, 0, -402, -803, -1205, -1605, -2005, -2404, -2801, -3196, -3589, -3980, -4369, -4756,
+    -5139, -5519, -5896, -6269, -6639, -7005, -7366, -7723, -8075, -8423, -8765, -9102, -9434,
+    -9759, -10079, -10393, -10701, -11002, -11297, -11585, -11866, -12139, -12406, -12665, -12916,
+    -13159, -13395, -13622, -13842, -14053, -14255, -14449, -14634, -14810, -14978, -15136, -15286,
+    -15426, -15557, -15678, -15790, -15892, -15985, -16069, -16142, -16206, -16260, -16305, -16339,
+    -16364, -16379, -16384, -16379, -16364, -16339, -16305, -16260, -16206, -16142, -16069, -15985,
+    -15892, -15790, -15678, -15557, -15426, -15286, -15136, -14978, -14810, -14634, -14449, -14255,
+    -14053, -13842, -13622, -13395, -13159, -12916, -12665, -12406, -12139, -11866, -11585, -11297,
+    -11002, -10701, -10393, -10079, -9759, -9434, -9102, -8765, -8423, -8075, -7723, -7366, -7005,
+    -6639, -6269, -5896, -5519, -5139, -4756, -4369, -3980, -3589, -3196, -2801, -2404, -2005,
+    -1605, -1205, -803, -402,
 ];

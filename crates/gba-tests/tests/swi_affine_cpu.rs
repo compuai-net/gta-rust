@@ -39,14 +39,24 @@ fn obj_src(b: &mut TestBus, addr: u32, sx: i16, sy: i16, ang: u8) {
 
 /// Pack a BgAffineSource (20 B): s32 cx, s32 cy, s16 dispx, s16 dispy,
 /// s16 sx, s16 sy, u16 theta (ang<<8), pad.
-fn bg_src(b: &mut TestBus, addr: u32, cx: i32, cy: i32, dispx: i16, dispy: i16, sx: i16, sy: i16, ang: u8) {
+/// Source params packed by `bg_src` (everything after cx/cy).
+#[derive(Clone, Copy)]
+struct AffineSrc {
+    dispx: i16,
+    dispy: i16,
+    sx: i16,
+    sy: i16,
+    ang: u8,
+}
+
+fn bg_src(b: &mut TestBus, addr: u32, cx: i32, cy: i32, p: AffineSrc) {
     w32(b, addr, cx);
     w32(b, addr + 4, cy);
-    w16(b, addr + 8, dispx);
-    w16(b, addr + 10, dispy);
-    w16(b, addr + 12, sx);
-    w16(b, addr + 14, sy);
-    w16(b, addr + 16, ((ang as u16) << 8) as i16);
+    w16(b, addr + 8, p.dispx);
+    w16(b, addr + 10, p.dispy);
+    w16(b, addr + 12, p.sx);
+    w16(b, addr + 14, p.sy);
+    w16(b, addr + 16, ((p.ang as u16) << 8) as i16);
     w16(b, addr + 18, 0);
 }
 
@@ -73,11 +83,11 @@ fn on_big_stack<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) ->
 
 /// Cardinal angles from swi_obj_affine_set_test.zig (sx = sy = 0x100).
 const OBJ_CARDINAL: &[(u8, [i16; 4])] = &[
-    (0x00, [0x100, 0, 0, 0x100]),            // identity
-    (0x20, [0xb5, -0xb5, 0xb5, 0xb5]),       // 45 deg
-    (0x40, [0, -0x100, 0x100, 0]),           // 90 deg
-    (0x80, [-0x100, 0, 0, -0x100]),          // 180 deg
-    (0xc0, [0, 0x100, -0x100, 0]),           // 270 deg
+    (0x00, [0x100, 0, 0, 0x100]),      // identity
+    (0x20, [0xb5, -0xb5, 0xb5, 0xb5]), // 45 deg
+    (0x40, [0, -0x100, 0x100, 0]),     // 90 deg
+    (0x80, [-0x100, 0, 0, -0x100]),    // 180 deg
+    (0xc0, [0, 0x100, -0x100, 0]),     // 270 deg
 ];
 
 #[test]
@@ -139,7 +149,11 @@ fn obj_affine_structure_full_circle() {
                 fails += 1;
                 eprintln!(
                     "objaffine ang {}: pa={} pb={} pc={} pd={}",
-                    i * 4, m[0], m[1], m[2], m[3]
+                    i * 4,
+                    m[0],
+                    m[1],
+                    m[2],
+                    m[3]
                 );
             }
         }
@@ -182,7 +196,11 @@ fn obj_affine_stride_2_vs_8() {
         // r1 = dst + 4*offset*count = DST + 32 for stride 8.
         if cpu.r[1] != DST + 32 {
             fails += 1;
-            eprintln!("objaffine stride-8 r1={:08x} want {:08x}", cpu.r[1], DST + 32);
+            eprintln!(
+                "objaffine stride-8 r1={:08x} want {:08x}",
+                cpu.r[1],
+                DST + 32
+            );
         }
         fails
     });
@@ -237,9 +255,45 @@ struct BgRef {
 }
 
 const BG_REFS: &[BgRef] = &[
-    BgRef { cx: 0x1_0000, cy: 0x1_0000, dispx: 120, dispy: 80, sx: 0x100, sy: 0x100, ang: 0x00, pa: 0x100, pb: 0, pc: 0, pd: 0x100 },
-    BgRef { cx: 0x1_0000, cy: 0x1_0000, dispx: 120, dispy: 80, sx: 0x100, sy: 0x100, ang: 0x40, pa: 0, pb: -0x100, pc: 0x100, pd: 0 },
-    BgRef { cx: -0x8000, cy: 0x2_0000, dispx: 120, dispy: 80, sx: 0x200, sy: 0x80, ang: 0x80, pa: -0x200, pb: 0, pc: 0, pd: -0x80 },
+    BgRef {
+        cx: 0x1_0000,
+        cy: 0x1_0000,
+        dispx: 120,
+        dispy: 80,
+        sx: 0x100,
+        sy: 0x100,
+        ang: 0x00,
+        pa: 0x100,
+        pb: 0,
+        pc: 0,
+        pd: 0x100,
+    },
+    BgRef {
+        cx: 0x1_0000,
+        cy: 0x1_0000,
+        dispx: 120,
+        dispy: 80,
+        sx: 0x100,
+        sy: 0x100,
+        ang: 0x40,
+        pa: 0,
+        pb: -0x100,
+        pc: 0x100,
+        pd: 0,
+    },
+    BgRef {
+        cx: -0x8000,
+        cy: 0x2_0000,
+        dispx: 120,
+        dispy: 80,
+        sx: 0x200,
+        sy: 0x80,
+        ang: 0x80,
+        pa: -0x200,
+        pb: 0,
+        pc: 0,
+        pd: -0x80,
+    },
 ];
 
 #[test]
@@ -249,14 +303,31 @@ fn bg_affine_matrix_and_start() {
         let mut fails = 0;
         for (i, c) in BG_REFS.iter().enumerate() {
             bus.ewram = [0; 0x40000];
-            bg_src(&mut bus, SRC, c.cx, c.cy, c.dispx, c.dispy, c.sx, c.sy, c.ang);
+            bg_src(
+                &mut bus,
+                SRC,
+                c.cx,
+                c.cy,
+                AffineSrc {
+                    dispx: c.dispx,
+                    dispy: c.dispy,
+                    sx: c.sx,
+                    sy: c.sy,
+                    ang: c.ang,
+                },
+            );
             let mut cpu = Cpu::default();
             cpu.r[0] = SRC;
             cpu.r[1] = DST;
             cpu.r[2] = 1;
             cpu.svc_bg_affine_set(&mut bus);
             // Matrix params.
-            let got = [r16(&mut bus, DST), r16(&mut bus, DST + 2), r16(&mut bus, DST + 4), r16(&mut bus, DST + 6)];
+            let got = [
+                r16(&mut bus, DST),
+                r16(&mut bus, DST + 2),
+                r16(&mut bus, DST + 4),
+                r16(&mut bus, DST + 6),
+            ];
             let want = [c.pa, c.pb, c.pc, c.pd];
             for k in 0..4 {
                 if got[k] != want[k] {
@@ -265,8 +336,12 @@ fn bg_affine_matrix_and_start() {
                 }
             }
             // Start coords: exact math from the STORED (s16) matrix.
-            let want_dx = c.cx.wrapping_sub(got[0] as i32 * c.dispx as i32).wrapping_sub(got[1] as i32 * c.dispy as i32);
-            let want_dy = c.cy.wrapping_sub(got[2] as i32 * c.dispx as i32).wrapping_sub(got[3] as i32 * c.dispy as i32);
+            let want_dx =
+                c.cx.wrapping_sub(got[0] as i32 * c.dispx as i32)
+                    .wrapping_sub(got[1] as i32 * c.dispy as i32);
+            let want_dy =
+                c.cy.wrapping_sub(got[2] as i32 * c.dispx as i32)
+                    .wrapping_sub(got[3] as i32 * c.dispy as i32);
             let dx = r32(&mut bus, DST + 8);
             let dy = r32(&mut bus, DST + 12);
             if dx != want_dx || dy != want_dy {
@@ -276,11 +351,17 @@ fn bg_affine_matrix_and_start() {
             // r3 residue = last Pa; r0/r1 past the last slot.
             if cpu.r[3] != c.pa as u32 {
                 fails += 1;
-                eprintln!("bgaffine ref[{i}] r3={:08x} want {:08x}", cpu.r[3], c.pa as u32);
+                eprintln!(
+                    "bgaffine ref[{i}] r3={:08x} want {:08x}",
+                    cpu.r[3], c.pa as u32
+                );
             }
             if cpu.r[0] != SRC + 20 || cpu.r[1] != DST + 16 {
                 fails += 1;
-                eprintln!("bgaffine ref[{i}] ptrs r0={:08x} r1={:08x}", cpu.r[0], cpu.r[1]);
+                eprintln!(
+                    "bgaffine ref[{i}] ptrs r0={:08x} r1={:08x}",
+                    cpu.r[0], cpu.r[1]
+                );
             }
         }
         fails
@@ -301,7 +382,19 @@ fn bg_affine_slots_one_call() {
         let mut bus = TestBus::new();
         bus.ewram = [0; 0x40000];
         for (i, s) in slots.iter().enumerate() {
-            bg_src(&mut bus, SRC + 20 * i as u32, s.0, s.1, s.2, s.3, s.4, s.5, s.6);
+            bg_src(
+                &mut bus,
+                SRC + 20 * i as u32,
+                s.0,
+                s.1,
+                AffineSrc {
+                    dispx: s.2,
+                    dispy: s.3,
+                    sx: s.4,
+                    sy: s.5,
+                    ang: s.6,
+                },
+            );
         }
         let mut cpu = Cpu::default();
         cpu.r[0] = SRC;
@@ -319,8 +412,12 @@ fn bg_affine_slots_one_call() {
                 fails += 1;
                 eprintln!("bgaffine slot {i}: pa={pa} pb={pb} pc={pc} pd={pd}");
             }
-            let want_dx = s.0.wrapping_sub(pa as i32 * s.2 as i32).wrapping_sub(pb as i32 * s.3 as i32);
-            let want_dy = s.1.wrapping_sub(pc as i32 * s.2 as i32).wrapping_sub(pd as i32 * s.3 as i32);
+            let want_dx =
+                s.0.wrapping_sub(pa as i32 * s.2 as i32)
+                    .wrapping_sub(pb as i32 * s.3 as i32);
+            let want_dy =
+                s.1.wrapping_sub(pc as i32 * s.2 as i32)
+                    .wrapping_sub(pd as i32 * s.3 as i32);
             let dx = r32(&mut bus, d.wrapping_add(8));
             let dy = r32(&mut bus, d.wrapping_add(12));
             if dx != want_dx || dy != want_dy {
@@ -335,7 +432,10 @@ fn bg_affine_slots_one_call() {
         }
         if cpu.r[0] != SRC + 60 || cpu.r[1] != DST + 48 {
             fails += 1;
-            eprintln!("bgaffine slots ptrs r0={:08x} r1={:08x}", cpu.r[0], cpu.r[1]);
+            eprintln!(
+                "bgaffine slots ptrs r0={:08x} r1={:08x}",
+                cpu.r[0], cpu.r[1]
+            );
         }
         fails
     });
@@ -347,7 +447,19 @@ fn bg_affine_count_zero_noop() {
     let fails = on_big_stack(|| {
         let mut bus = TestBus::new();
         bus.ewram = [0; 0x40000];
-        bg_src(&mut bus, SRC, 0x1_0000, 0x1_0000, 120, 80, 0x100, 0x100, 0x30);
+        bg_src(
+            &mut bus,
+            SRC,
+            0x1_0000,
+            0x1_0000,
+            AffineSrc {
+                dispx: 120,
+                dispy: 80,
+                sx: 0x100,
+                sy: 0x100,
+                ang: 0x30,
+            },
+        );
         for i in 0..8u32 {
             w32(&mut bus, DST + 4 * i, 0x5A5A_5A55);
         }
@@ -386,7 +498,10 @@ fn sine_lut_matches_float_reference() {
         let want = (16384.0 * x.sin()) as i32; // trunc toward zero
         if gba_core::swi::SINE_LUT[n] as i32 != want {
             fails += 1;
-            eprintln!("sine_lut[{n}]: got {} want {want}", gba_core::swi::SINE_LUT[n]);
+            eprintln!(
+                "sine_lut[{n}]: got {} want {want}",
+                gba_core::swi::SINE_LUT[n]
+            );
         }
     }
     assert_eq!(fails, 0, "{fails} sine LUT entry/entries deviate");
@@ -412,7 +527,19 @@ fn svc_call_routes_the_affine_family() {
         }
         // 0x0E BgAffineSet: ref[0] -> pa = 0x100
         bus.ewram = [0; 0x40000];
-        bg_src(&mut bus, SRC, 0x1_0000, 0x1_0000, 120, 80, 0x100, 0x100, 0x00);
+        bg_src(
+            &mut bus,
+            SRC,
+            0x1_0000,
+            0x1_0000,
+            AffineSrc {
+                dispx: 120,
+                dispy: 80,
+                sx: 0x100,
+                sy: 0x100,
+                ang: 0x00,
+            },
+        );
         let mut cpu = Cpu::default();
         cpu.r[0] = SRC;
         cpu.r[1] = DST;

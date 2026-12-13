@@ -55,7 +55,7 @@ fn isqrt_ref(x: u32) -> u32 {
     let mut lo: u64 = 0;
     let mut hi: u64 = 65536; // 65536^2 = 2^32 > u32::MAX
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if mid * mid <= x as u64 {
             lo = mid;
         } else {
@@ -294,7 +294,10 @@ fn arctan2_cards_edges_and_quadrants() {
             cpu.svc_arc_tan2();
             if cpu.r[0] != want {
                 fails += 1;
-                eprintln!("arctan2({x:#x}, {y:#x}): r0={:08x}, want {want:08x}", cpu.r[0]);
+                eprintln!(
+                    "arctan2({x:#x}, {y:#x}): r0={:08x}, want {want:08x}",
+                    cpu.r[0]
+                );
             }
             if cpu.r[3] != 0x170 {
                 fails += 1;

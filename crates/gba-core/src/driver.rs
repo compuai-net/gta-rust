@@ -85,10 +85,6 @@ fn base_name(p: &str) -> String {
     }
 }
 
-/// The full run, mirroring C++ `gba_run` step for step. Returns the exit
-/// code (0 ok, 1 ROM load failure, 2 EWRAM self-test mismatch, 3 state I/O)
-/// and fills `res` (the C++ out-parameter).
-
 /// GBA key bit masks (raw pressed bits as fed to KEYINPUT, active-low).
 pub const KEY_A: u16 = 0x0001;
 pub const KEY_B: u16 = 0x0002;
@@ -127,10 +123,17 @@ pub fn parse_key_script(spec: &str) -> std::result::Result<Vec<(u64, u16, u64)>,
         if parts.len() < 2 || parts.len() > 3 {
             return Err(format!("key event '{ev}': want frame:key[:hold]"));
         }
-        let frame: u64 = parts[0].trim().parse().map_err(|_| format!("key event '{ev}': bad frame"))?;
-        let mask = key_mask(parts[1]).ok_or_else(|| format!("key event '{ev}': unknown key '{}'", parts[1]))?;
+        let frame: u64 = parts[0]
+            .trim()
+            .parse()
+            .map_err(|_| format!("key event '{ev}': bad frame"))?;
+        let mask = key_mask(parts[1])
+            .ok_or_else(|| format!("key event '{ev}': unknown key '{}'", parts[1]))?;
         let hold: u64 = if parts.len() == 3 {
-            parts[2].trim().parse().map_err(|_| format!("key event '{ev}': bad hold"))?
+            parts[2]
+                .trim()
+                .parse()
+                .map_err(|_| format!("key event '{ev}': bad hold"))?
         } else {
             8
         };
@@ -142,6 +145,9 @@ pub fn parse_key_script(spec: &str) -> std::result::Result<Vec<(u64, u16, u64)>,
     Ok(out)
 }
 
+/// The full run, mirroring C++ `gba_run` step for step. Returns the exit
+/// code (0 ok, 1 ROM load failure, 2 EWRAM self-test mismatch, 3 state I/O)
+/// and fills `res` (the C++ out-parameter).
 pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     let mut m = Machine::new();
     if !cfg.bios_path.is_empty() && !m.load_bios(&cfg.bios_path) {

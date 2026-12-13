@@ -18,13 +18,17 @@ const SENT: u8 = 0xAB;
 const GUARD: usize = 16;
 
 fn put_bytes(b: &mut TestBus, addr: u32, data: &[u8]) {
-    for (i, &v) in data.iter().enumerate() { b.write8(addr + i as u32, v, 0); }
+    for (i, &v) in data.iter().enumerate() {
+        b.write8(addr + i as u32, v, 0);
+    }
 }
 fn get_bytes(b: &mut TestBus, addr: u32, n: usize) -> Vec<u8> {
     (0..n).map(|i| b.read8(addr + i as u32, 0, false)).collect()
 }
 fn paint(b: &mut TestBus, addr: u32, n: usize) {
-    for i in 0..n { b.write8(addr + i as u32, SENT, 0); }
+    for i in 0..n {
+        b.write8(addr + i as u32, SENT, 0);
+    }
 }
 
 /// Port of codec.zig `rl`: run-length encode with header(0x30, len), padded to 4.
@@ -35,7 +39,9 @@ fn rl_compress(data: &[u8]) -> Vec<u8> {
     let mut i = 0usize;
     while i < data.len() {
         let mut run = 1usize;
-        while i + run < data.len() && run < 130 && data[i + run] == data[i] { run += 1; }
+        while i + run < data.len() && run < 130 && data[i + run] == data[i] {
+            run += 1;
+        }
         if run >= 3 {
             out.push(0x80 | ((run - 3) as u8));
             out.push(data[i]);
@@ -46,7 +52,9 @@ fn rl_compress(data: &[u8]) -> Vec<u8> {
                 if i + lit + 2 < data.len()
                     && data[i + lit] == data[i + lit + 1]
                     && data[i + lit + 1] == data[i + lit + 2]
-                { break; }
+                {
+                    break;
+                }
                 lit += 1;
             }
             out.push((lit - 1) as u8);
@@ -54,12 +62,16 @@ fn rl_compress(data: &[u8]) -> Vec<u8> {
             i += lit;
         }
     }
-    while out.len() % 4 != 0 { out.push(0); }
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
     out
 }
 
 /// zig `runs(n)`: element i = (i / 5) & 0xff.
-fn runs(n: usize) -> Vec<u8> { (0..n).map(|i| ((i / 5) & 0xFF) as u8).collect() }
+fn runs(n: usize) -> Vec<u8> {
+    (0..n).map(|i| ((i / 5) & 0xFF) as u8).collect()
+}
 
 fn round_wram(data: &[u8]) {
     let mut bus = Box::new(TestBus::new());
@@ -68,11 +80,16 @@ fn round_wram(data: &[u8]) {
     put_bytes(b, SRC, &comp);
     paint(b, DST, data.len() + GUARD);
     let mut cpu = Cpu::default();
-    cpu.r[0] = SRC; cpu.r[1] = DST; cpu.r[2] = 0xDEAD_BEEF;
+    cpu.r[0] = SRC;
+    cpu.r[1] = DST;
+    cpu.r[2] = 0xDEAD_BEEF;
     cpu.svc_rl_uncomp_wram(b);
     let got = get_bytes(b, DST, data.len() + GUARD);
     assert_eq!(&got[..data.len()], data, "0x14 roundtrip");
-    assert!(got[data.len()..].iter().all(|&x| x == SENT), "0x14 guard region");
+    assert!(
+        got[data.len()..].iter().all(|&x| x == SENT),
+        "0x14 guard region"
+    );
     assert_eq!(cpu.r[2], 0xDEAD_BEEF, "0x14 r2 preserved");
     assert_eq!(cpu.r[3], 0x170, "0x14 r3");
     assert_eq!(cpu.r[1], DST + data.len() as u32, "0x14 r1 = bytes written");
@@ -85,11 +102,15 @@ fn round_vram(data: &[u8]) {
     put_bytes(b, SRC, &comp);
     paint(b, DST, data.len() + GUARD);
     let mut cpu = Cpu::default();
-    cpu.r[0] = SRC; cpu.r[1] = DST;
+    cpu.r[0] = SRC;
+    cpu.r[1] = DST;
     cpu.svc_rl_uncomp_vram(b);
     let got = get_bytes(b, DST, data.len() + GUARD);
     assert_eq!(&got[..data.len()], data, "0x15 roundtrip");
-    assert!(got[data.len()..].iter().all(|&x| x == SENT), "0x15 guard region");
+    assert!(
+        got[data.len()..].iter().all(|&x| x == SENT),
+        "0x15 guard region"
+    );
     assert_eq!(cpu.r[3], 0x170, "0x15 r3");
     assert_eq!(cpu.r[1], DST + data.len() as u32, "0x15 r1");
 }
@@ -122,7 +143,8 @@ fn rl_final_run_overshoot() {
     put_bytes(b, SRC, &over);
     paint(b, DST, 8);
     let mut cpu = Cpu::default();
-    cpu.r[0] = SRC; cpu.r[1] = DST;
+    cpu.r[0] = SRC;
+    cpu.r[1] = DST;
     cpu.svc_rl_uncomp_wram(b);
     assert_eq!(&get_bytes(b, DST, 8), b"BBBBBBBB", "final run overshoot");
 }
@@ -134,9 +156,13 @@ fn rl_size0_nowrite() {
     put_bytes(b, SRC, &[0x30, 0, 0, 0]);
     paint(b, DST, 8);
     let mut cpu = Cpu::default();
-    cpu.r[0] = SRC; cpu.r[1] = DST;
+    cpu.r[0] = SRC;
+    cpu.r[1] = DST;
     cpu.svc_rl_uncomp_wram(b);
-    assert!(get_bytes(b, DST, 8).iter().all(|&x| x == SENT), "size0 nowrite");
+    assert!(
+        get_bytes(b, DST, 8).iter().all(|&x| x == SENT),
+        "size0 nowrite"
+    );
     assert_eq!(cpu.r[0], SRC + 4, "size0 r0");
     assert_eq!(cpu.r[3], 0x170, "size0 r3");
 }
@@ -151,8 +177,13 @@ fn rl_guard_bios_src() {
         let _ = comp;
         paint(b, DST, data.len() + GUARD);
         let mut cpu = Cpu::default();
-        cpu.r[0] = 0x0100_0000; cpu.r[1] = DST;
-        if kind == 0 { cpu.svc_rl_uncomp_wram(b); } else { cpu.svc_rl_uncomp_vram(b); }
+        cpu.r[0] = 0x0100_0000;
+        cpu.r[1] = DST;
+        if kind == 0 {
+            cpu.svc_rl_uncomp_wram(b);
+        } else {
+            cpu.svc_rl_uncomp_vram(b);
+        }
         let got = get_bytes(b, DST, data.len() + GUARD);
         assert!(got.iter().all(|&x| x == SENT), "guard nowrite kind {kind}");
         assert_eq!(cpu.r[3], 0x170, "guard r3 kind {kind}");

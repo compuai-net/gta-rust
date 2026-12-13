@@ -37,8 +37,10 @@ fn main() {
         let ok = cpu.r[0] == eq as u32 && cpu.r[1] == er as u32;
         if !ok {
             fails += 1;
-            println!("case {i}: ({a}, {b}) -> r0={:08x} (exp {:08x}) r1={:08x} (exp {:08x}) r3={:08x}",
-                     cpu.r[0], eq as u32, cpu.r[1], er as u32, cpu.r[3]);
+            println!(
+                "case {i}: ({a}, {b}) -> r0={:08x} (exp {:08x}) r1={:08x} (exp {:08x}) r3={:08x}",
+                cpu.r[0], eq as u32, cpu.r[1], er as u32, cpu.r[3]
+            );
         }
     }
     println!("direct svc_div check: {fails} failures");

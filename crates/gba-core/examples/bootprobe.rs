@@ -28,7 +28,10 @@ fn main() {
         eprintln!("bios load failed");
         std::process::exit(1);
     }
-    let sav = SavOpts { path: "/dev/null".into(), ..Default::default() };
+    let sav = SavOpts {
+        path: "/dev/null".into(),
+        ..Default::default()
+    };
     if !m.boot(rom, &sav) {
         eprintln!("boot failed");
         std::process::exit(1);
@@ -48,7 +51,10 @@ fn main() {
             if a0 == 0x0400_0006 && !mt.is_write {
                 log.borrow_mut().push(format!(
                     "  VCRD val={:04x} pc={:08x} n={}",
-                    mt.val, mt.pc, counter.get()));
+                    mt.val,
+                    mt.pc,
+                    counter.get()
+                ));
                 counter.set(counter.get() + 1);
                 return;
             }
@@ -61,18 +67,23 @@ fn main() {
                 if a == 0x0400_0006 && !mt.is_write {
                     log.borrow_mut().push(format!(
                         "  VCRD val={:04x} pc={:08x} c={}",
-                        mt.val, mt.pc, counter.get()));
+                        mt.val,
+                        mt.pc,
+                        counter.get()
+                    ));
                 } else if io {
                     log.borrow_mut().push(format!(
                         "  MMIO W a={:08x} v={:08x} sz={} pc={:08x}",
-                        a, mt.val, mt.size, mt.pc));
+                        a, mt.val, mt.size, mt.pc
+                    ));
                 }
             }
         });
     }
     // instruction trace (capped), for flow analysis
     let itrace: std::rc::Rc<std::cell::RefCell<std::fs::File>> = std::rc::Rc::new(
-        std::cell::RefCell::new(std::fs::File::create(format!("{}.instr", out_txt)).unwrap()));
+        std::cell::RefCell::new(std::fs::File::create(format!("{}.instr", out_txt)).unwrap()),
+    );
     {
         let itrace = itrace.clone();
         let counter = std::cell::Cell::new(0u64);
@@ -93,7 +104,7 @@ fn main() {
         // framebuffer (RGB555 words -> RGB888 bytes)
         let mut buf = Vec::with_capacity(240 * 160 * 3);
         for &w in m.fb() {
-            let r = ((w >> 0) & 0x1f) as u8;
+            let r = (w & 0x1f) as u8;
             let g = ((w >> 5) & 0x1f) as u8;
             let b = ((w >> 10) & 0x1f) as u8;
             buf.push(r << 3);
@@ -107,21 +118,60 @@ fn main() {
         // mid-frame VCOUNT sample: half a frame after the boundary
         m.run_to_cycle(m.cpu.cycles + ppu::K_FRAME_CYCLES / 2, 0);
         let vmid = m.bus.read16(0x0400_0006, 0, false);
-        writeln!(txt, "  MIDFRAME VCOUNT={} DISPSTAT={:04x} pc={:08x}", vmid,
-            m.bus.read16(0x0400_0004, 0, false), m.cpu.r[15]).unwrap();
+        writeln!(
+            txt,
+            "  MIDFRAME VCOUNT={} DISPSTAT={:04x} pc={:08x}",
+            vmid,
+            m.bus.read16(0x0400_0004, 0, false),
+            m.cpu.r[15]
+        )
+        .unwrap();
         writeln!(itrace.borrow_mut(), "==FRAME {}", f).unwrap();
         for line in log.borrow_mut().drain(..) {
             writeln!(txt, "{}", line).unwrap();
         }
         writeln!(txt, "== frame {}", f).unwrap();
-        writeln!(txt, " cycles={} r15={:08x} r13={:08x} ime={}", m.cpu.cycles, m.cpu.r[15], m.cpu.r[13], m.cpu.ime).unwrap();
-        writeln!(txt, " DISPCNT={:04x} DISPSTAT={:04x} VCOUNT={}", rd16(&mut m, 0x0400_0000), rd16(&mut m, 0x0400_0004), rd16(&mut m, 0x0400_0006)).unwrap();
-        writeln!(txt, " BG0CNT={:04x} BG1CNT={:04x} BG2CNT={:04x}", rd16(&mut m, 0x0400_0008), rd16(&mut m, 0x0400_000A), rd16(&mut m, 0x0400_000C)).unwrap();
-        writeln!(txt, " BG0HOFS={:04x} BG0VOFS={:04x}", rd16(&mut m, 0x0400_0010), rd16(&mut m, 0x0400_0012)).unwrap();
+        writeln!(
+            txt,
+            " cycles={} r15={:08x} r13={:08x} ime={}",
+            m.cpu.cycles, m.cpu.r[15], m.cpu.r[13], m.cpu.ime
+        )
+        .unwrap();
+        writeln!(
+            txt,
+            " DISPCNT={:04x} DISPSTAT={:04x} VCOUNT={}",
+            rd16(&mut m, 0x0400_0000),
+            rd16(&mut m, 0x0400_0004),
+            rd16(&mut m, 0x0400_0006)
+        )
+        .unwrap();
+        writeln!(
+            txt,
+            " BG0CNT={:04x} BG1CNT={:04x} BG2CNT={:04x}",
+            rd16(&mut m, 0x0400_0008),
+            rd16(&mut m, 0x0400_000A),
+            rd16(&mut m, 0x0400_000C)
+        )
+        .unwrap();
+        writeln!(
+            txt,
+            " BG0HOFS={:04x} BG0VOFS={:04x}",
+            rd16(&mut m, 0x0400_0010),
+            rd16(&mut m, 0x0400_0012)
+        )
+        .unwrap();
         writeln!(txt, " POSTFLG={:04x}", rd16(&mut m, 0x0400_0208)).unwrap();
         for (ch, base) in [(0u32, 0x0400_00B0u32), (3, 0x0400_00D0)] {
-            writeln!(txt, " DMA{} SAD={:08x} DAD={:08x} CNT_L={:04x} CNT_H={:04x}",
-                ch, rd32(&mut m, base), rd32(&mut m, base + 4), rd16(&mut m, base + 8), rd16(&mut m, base + 10)).unwrap();
+            writeln!(
+                txt,
+                " DMA{} SAD={:08x} DAD={:08x} CNT_L={:04x} CNT_H={:04x}",
+                ch,
+                rd32(&mut m, base),
+                rd32(&mut m, base + 4),
+                rd16(&mut m, base + 8),
+                rd16(&mut m, base + 10)
+            )
+            .unwrap();
         }
         let mut pal = String::new();
         for i in 0..24 {
@@ -140,12 +190,19 @@ fn main() {
         for i in 0..(0x4000 / 4) {
             let w = rd32(&mut m, 0x0600_0000 + 4 * i);
             ck = ck.wrapping_mul(16777619) ^ w;
-            if w != 0 { nz += 1; }
+            if w != 0 {
+                nz += 1;
+            }
         }
         writeln!(txt, " VRAM tiledata: nonzero_words={} fnv={:08x}", nz, ck).unwrap();
         // IWRAM scratch regions
         let mut iw = String::new();
-        let regions: [(u32, usize); 4] = [(0x0300_0800, 8), (0x0300_1200, 8), (0x0300_1400, 8), (0x0300_1600, 8)];
+        let regions: [(u32, usize); 4] = [
+            (0x0300_0800, 8),
+            (0x0300_1200, 8),
+            (0x0300_1400, 8),
+            (0x0300_1600, 8),
+        ];
         for (base, n) in regions {
             for i in 0..n {
                 iw.push_str(&format!("{:08x} ", rd32(&mut m, base + 4 * i as u32)));
