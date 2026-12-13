@@ -29,7 +29,21 @@ impl Cpu {
     /// (the BIOS-less bridge only covers the services a ROM actually calls;
     /// see docs/swi-gap-report.md).
     pub fn svc_call<B: MemBus>(&mut self, num: u8, bus: &mut B) {
+        // GBA_SWI_DEBUG=1: dump every native SWI dispatch (diagnostics only,
+        // never affects goldens -- the env var is unset in all test runs).
+        if std::env::var_os("GBA_SWI_DEBUG").is_some() {
+            eprintln!(
+                "swi num={num:#04x} r0={:#010x} r1={:#010x} r2={:#010x} r3={:#010x} lr={:#010x}",
+                self.r[0],
+                self.r[1],
+                self.r[2],
+                self.r[3],
+                self.r[14]
+            );
+        }
         match num {
+            0x04 => self.svc_intr_wait(bus, false),
+            0x05 => self.svc_intr_wait(bus, true),
             0x06 => self.svc_div(),
             0x07 => self.svc_div_arm(),
             0x08 => self.svc_sqrt(),
@@ -51,8 +65,51 @@ impl Cpu {
             0x13 => self.svc_huff_uncomp(bus),
             0x19 => self.svc_sound_bias(bus),
             0x1F => self.svc_midi_key2_freq(bus),
-            _ => {} // unimplemented SWI: no-op
+            _ => {
+                if std::env::var_os("GBA_SWI_DEBUG").is_some() {
+                    eprintln!("swi UNIMPLEMENTED num={num:#04x}");
+                }
+            } // unimplemented SWI: no-op
         }
+    }
+
+    // ------------------------------------------------------------------
+    // SWI 0x04 -- IntrWait / SWI 0x05 -- VBlankIntrWait
+    // ------------------------------------------------------------------
+    /// emibios `intr_wait.s` contract (mirrors the retail BIOS):
+    /// - `r1` = flags to wait for. `r0 != 0` (SWI 0x05 forces r0 = 1, r1 = 1)
+    ///   discards stale matched flags and waits for a NEW one; `r0 == 0`
+    ///   returns immediately when a waited flag is already set.
+    /// - The wait parks the CPU (halted) at the SVC shim; the wait loop
+    ///   (emibios `.intr_wait_check`) runs at the resume gate in `Cpu::step`
+    ///   once the IRQ handler has returned. The polled flags word is the
+    ///   native `intr_flag_word` CPU field, OR-ed in `poll_irq` whenever an
+    ///   IRQ exception is taken.
+    /// - Return: r0 = matched (acked) flags, r1 unchanged, r3 = 0.
+    pub fn svc_intr_wait<B: MemBus>(&mut self, bus: &mut B, vblank: bool) {
+        let mask: u16 = if vblank { 1 } else { self.r[1] as u16 };
+        let word = self.intr_flag_word;
+        let matched = mask & word;
+        // emibios r0 == 0 path (.intr_wait_check0): return immediately if a
+        // waited flag is already set (acked on the way out). emibios leaves
+        // IME = 1 on this exit (strb r4 before the beq), so mirror that.
+        if !vblank && self.r[0] == 0 && matched != 0 {
+            self.intr_flag_word = word & !matched;
+            bus.write16(0x0400_0208, 1, self.r[15]); // IME = 1 (emibios)
+            self.r[0] = matched as u32;
+            self.r[3] = 0;
+            return;
+        }
+        // Otherwise: ack the currently-matched flags (emibios .intr_wait_ack
+        // -- the "discard stale flag" half of VBlankIntrWait), force IME = 1
+        // ("a pending IRQ is taken here"), and park.
+        if matched != 0 {
+            self.intr_flag_word = word & !matched;
+        }
+        bus.write16(0x0400_0208, 1, self.r[15]); // IME = 1 (emibios strb r4)
+        self.intr_wait_mask = mask;
+        self.intr_wait_active = true;
+        self.halted = true;
     }
 
     // ------------------------------------------------------------------

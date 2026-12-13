@@ -523,9 +523,11 @@ pub fn run_cpu_thumb() -> String {
         },
     );
 
-    // ---- hand_svc_noop: a SWI other than #6 is a no-op ----
-    // ARM swi #0x050000 (number 5) -> the native side does nothing; r0/r1 are
-    // unchanged and execution returns cleanly.
+    // ---- hand_svc_noop: an unimplemented SWI number is a no-op ----
+    // ARM swi #0x030000 (number 3, SoftwareSoftReset -- unimplemented in both
+    // bridges) -> the native side does nothing; r0/r1 are unchanged and
+    // execution returns cleanly. Number 5 guarded this path before SWI 0x04/0x05
+    // (IntrWait/VBlankIntrWait) became native -- see Cpu::svc_intr_wait.
     hand_run(
         &mut cpu,
         &mut bus,
@@ -536,7 +538,7 @@ pub fn run_cpu_thumb() -> String {
         "hand_svc_noop",
         trace,
         |cpu, bus| {
-            bus.write32(EWRAM_BASE, 0xEF05_0000, 0); // ARM: swi #0x050000
+            bus.write32(EWRAM_BASE, 0xEF03_0000, 0); // ARM: swi #0x030000
             bus.write32(EWRAM_BASE + 4, 0xE3A0_3077, 0); // ARM: mov r3,#0x77
             bus.write32(vec + 0x08, 0xE1B0_F00E, 0); // SVC handler: movs pc,lr
             cpu.vector_base = vec;

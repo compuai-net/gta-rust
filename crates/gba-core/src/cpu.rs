@@ -72,6 +72,22 @@ pub struct Cpu {
     /// nothing; it wakes when (IE & IF) != 0.
     pub halted: bool,
 
+    /// BIOS-less bridge: native IntrWait flags word (SWI 0x04/0x05). The
+    /// retail BIOS IRQ dispatcher ORs every dispatched interrupt into a flags
+    /// word that IntrWait polls and acks (emibios `intr_wait.s` polls
+    /// 0x03FFFFF8; emibios's own `exception_irq` never sets it -- the word
+    /// there is only meaningful to games that replicate the BIOS contract).
+    /// Here the word is a CPU field, OR-ed in `poll_irq` at dispatch time.
+    /// Transient by design: NOT part of the savestate (the C++ reference has
+    /// no such service; the golden blob layout must stay byte-exact).
+    pub intr_flag_word: u16,
+    /// A parked IntrWait/VBlankIntrWait wait loop. The resume gate in `step`
+    /// runs emibios `.intr_wait_check` when the CPU is back at the SVC shim
+    /// boundary after an IRQ handler returned.
+    pub intr_wait_active: bool,
+    /// The flags (r1) the parked IntrWait waits for; VBlankIntrWait: bit 0.
+    pub intr_wait_mask: u16,
+
     /// Exception vectors live at vectorBase + {SWI 0x08, IRQ 0x18, FIQ 0x1C}.
     /// Real hardware: vectorBase == 0 (BIOS at 0x00000000). Test hook: the
     /// harness points vectorBase at EWRAM and installs a handler there.
@@ -100,6 +116,9 @@ impl Cpu {
             ime: false,
             ei_pending: false,
             halted: false,
+            intr_flag_word: 0,
+            intr_wait_active: false,
+            intr_wait_mask: 0,
             vector_base: 0,
             trace_instr: None,
         }
@@ -216,6 +235,9 @@ impl Cpu {
         self.ime = false; // fresh interrupt state (harnesses reuse one Cpu)
         self.ei_pending = false;
         self.halted = false;
+        self.intr_flag_word = 0;
+        self.intr_wait_active = false;
+        self.intr_wait_mask = 0;
     }
 
     // --- interrupt master enable + EI delay (gboy lesson) -------------------
@@ -248,6 +270,12 @@ impl Cpu {
         if (ie & iflg) == 0 {
             return false;
         }
+        // BIOS-less bridge: mirror the retail BIOS IRQ dispatcher, which
+        // records each dispatched interrupt in the IntrWait flags word. Bits
+        // accumulate (sticky) until an IntrWait acks them -- that is exactly
+        // the contract games rely on; VBlankIntrWait passes r0 = 1 to discard
+        // stale flags before waiting for a fresh one.
+        self.intr_flag_word |= (ie & iflg & 0xFF) as u16;
         let not_executed = self.r[15].wrapping_sub(8); // the instruction about to run
         self.enter_exception(
             self.vector_base.wrapping_add(0x18),
@@ -257,6 +285,28 @@ impl Cpu {
             not_executed.wrapping_add(4),
         );
         true
+    }
+
+    /// emibios `.intr_wait_check` (the IntrWait wait-loop body): IME = 0,
+    /// read the flags word, ack the matched bits, IME = 1. Returns true when
+    /// a waited flag matched -- the caller returns to the ROM then, with
+    /// r0 = matched and r3 = 0 set here (emibios: "r0 = matched flags,
+    /// r1 unchanged, r3 = 0"). Otherwise the caller re-halts.
+    fn intr_wait_check<B: MemBus>(&mut self, bus: &mut B) -> bool {
+        bus.write16(0x0400_0208, 0, self.r[15]); // IME = 0 (emibios strb r3)
+        let matched = self.intr_wait_mask & self.intr_flag_word;
+        if matched != 0 {
+            self.intr_flag_word &= !matched; // ack (emibios bicne/strhne)
+        }
+        bus.write16(0x0400_0208, 1, self.r[15]); // IME = 1 (emibios strb r4)
+        if matched != 0 {
+            self.r[0] = matched as u32;
+            self.r[3] = 0;
+            self.intr_wait_active = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Take an exception: save CPSR into the NEW mode's SPSR (with the T bit
@@ -352,6 +402,31 @@ impl Cpu {
         // anything. An enabled, pending IRQ ((IE & IF) != 0) wakes it.
         if bus.consume_halt() {
             self.halted = true;
+        }
+        // IntrWait resume gate (BIOS-less bridge): an IRQ that wakes a parked
+        // IntrWait dispatches its handler, which returns to the SVC shim
+        // (not_executed = the shim fetch). At that boundary -- r[15] ==
+        // vector_base + 16, i.e. the shim at +8 is the next fetch -- run
+        // emibios `.intr_wait_check`: ack a matched flag and return to the
+        // ROM (r0 = matched, r3 = 0), or re-halt. The gate cannot fire while
+        // the handler runs (r[15] then sits in the IRQ vector range) nor
+        // while parked (halted). Documented edge: a game whose IRQ handler
+        // itself issues an SWI while an IntrWait is parked sees that nested
+        // service's r0/r3 acked; the real BIOS runs the wait loop from the
+        // stack instead. Not observed in any test or commercial ROM trace.
+        if self.intr_wait_active
+            && !self.halted
+            && self.r[15] == self.vector_base.wrapping_add(16)
+        {
+            if !self.intr_wait_check(bus) {
+                self.halted = true; // emibios .intr_wait_rehalt
+                const K_HALT_SLICE: u32 = 1232;
+                self.cycles += K_HALT_SLICE as u64;
+                return K_HALT_SLICE;
+            }
+            // matched: fall through; the handler already acked IF, so
+            // poll_irq stays quiet and the shim returns to the ROM with
+            // r0/r3 set.
         }
         if self.halted {
             let ie = bus.read16(0x0400_0200, self.r[15], false);
