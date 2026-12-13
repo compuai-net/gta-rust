@@ -310,3 +310,71 @@ vorhandenen Build-Artefakte verifiziert. Der Schritt `zig build rom`
    `st`-Reads sind nicht-volatile (Verdrehungs-Risiko bei Snapshots) und
    die `DBG`-Region liegt innerhalb von `cases[2048]` — vor verwertbaren
    Snapshots zu korrigieren.
+
+## 7. Kommerzielle ROMs (`/workspace/uploads`): IntrWait-Brücke + Dump-Intität (dieser Chat)
+
+### 7.1 SWI 0x04/0x05 nativ (commit `353d938`)
+
+Die kommerziellen ROMs parken in Spin-Wait-Schleifen auf einem
+Flags-Wort nach dem emibios-Vertrag (`intr_wait.s` pollt `0x03FFFFF8`),
+das nur der echte-BIOS-IRQ-Dispatcher füllt. Der BIOS-less-Bridge fehlen
+diese Diensste — die ROMs hingen. Neu: `Cpu.intr_flag_word` (sticky,
+OR-ing bei jedem Dispatch in `poll_irq`), `svc_intr_wait` (0x04) /
+VBlankIntrWait (0x05, r0=1 verwirft alte Flags), Park mit Resume-Gate
+nach `.intr_wait_check` (IME=0 während des Polls, ACK, IME=1 —
+wortgetreu an `intr_wait.s`). Transient: **nicht** im Savestate
+(C++-Referenz kennt den Dienst nicht; Golden-Blob-Layout bleibt
+byte-exakt). Suite **170/170** grün (38 Binaries).
+
+**Wirksamkeit nachgewiesen (120-F-frame-MMIO-Trace, Zelda):**
+VBlank-IRQ (IF=0x1) und Timer0-IRQ (IF=0x4) werden je **120/120× pro
+Frame** delivered; der Spiel-Handler (`0x3007FFC` ← `0x3005D90`, vom
+Boot installiert) läuft jeden VBlank, räumt die Flags ab. Die Boot-
+Schleife ist damit VBlank-pace-echt.
+
+### 7.2ROM-Intität: alle vier Dumpes sind verdächtig (nicht Emulator)
+
+Nach der IntrWait-Brücke rendern **alle vier** kommerziellen ROMs
+weiterhin uniform (cast/pkmn weiß, slug schwarz, zelda weiß) — und
+zwar **beide Emulatoren identisch**:
+
+| Befund | Zelda | Cast | Pkmn | Slug |
+|---|---|---|---|---|
+| Header-Checksumme (0xBD) | BAD | BAD | BAD | BAD |
+| trailing 0xFF-Region | 2145 KB | 1419 KB | 1336 KB | 227 KB |
+| echtes Datenende | 0xDE7DA4 | 0x69D3F4 | 0xEB218C | 0x7C7228 |
+| 120 Frames: PNG | uniform | uniform | uniform | uniform |
+| 120 Frames: WAV (peak) | 0 (stille) | — | — | — |
+
+- **Rust == C++-Referenz** (`gba-emulator/build-rel/gba_cli`): Zelda
+  120 Frames → beide Emulatoren: uniformer Frame + **vollständig
+  stiller** WAV (96000 Samples, peak=0). **Kein Rust-Regression** —
+  der Port ist verhaltensgleich zur Referenz.
+- **Zelda-Symptomprofil:** Boot healthy (IRQs an: IE=0x2005, IME=1,
+  Handler installiert) → aber `DISPCNT` wird **einmal** auf `0`
+  (forced blank) geschrieben und **nie** wieder; der Sound-Treiber
+  (IWRAM-Dispatcher `0x3005D90`) pumpt jeden Frame **Nullen** in die
+  Sound-FIFO (DMA3, immediate, `CNT_H=0x8000`, Quelle `0x3007DDC`
+  bleibt leer — das Spiel *löscht* den Puffer via `0x80AF926/930`
+  statt ihn mit Sample-Daten zu füllen); die „Struct"-Tabellen bei
+  `0x8001044/84/C4` sind **Arithmetische-Folgen** (`0,1,2,…,31` bzw.
+  `0,32,64,…,992`) — **SWI-Testvektor-Muster**, keine Spiel-Daten;
+  das Spiel liest `0x08DE7D54` (21×/Frame) — **exakt am Rand** seiner
+  (abgebrochenen) Datenregion (`0xDE7DA4`).
+- **Nintendo-Logo** (`0x04–0x20`): byte-identisch zum verifizierten
+  Referenz-ROM (`test_rom.gba`) — die Header-Region ist intakt; die
+  **Daten-/Code-Regionen** der Dumpes sind es nicht (Checksum BAD +
+  0xFF-Schwänze + Testvektor-Tabellen).
+- **Schlussfolgerung:** Die vier Dateien in `/workspace/uploads` sind
+  **keine sauberen Retail-Dumps** (defekt / truncated / rebuilt).
+  Der Emulator (Rust *und* C++) führt sie treu aus; die ROM-Logik
+  erreicht nie Display-/Audio-Ausgabe. Vergleichbar zum SpongeBob-
+  Fall (Dump vom User als defekt bestätigt). **Nächster Schritt:
+  clean dumps** — dann greifen die bereits verifizierten Pfade.
+
+### 7.3 Verifikationsstand
+
+- Suite: **170/170** (38 Binaries, `cargo test --workspace --release`,
+  `RUST_MIN_STACK=134217728 -j 8`).
+- Commit `353d938` (cpu.rs +75, swi.rs +59, harness.rs +10/−5).
+- Nicht auf anderer VM/Target verifiziert.
