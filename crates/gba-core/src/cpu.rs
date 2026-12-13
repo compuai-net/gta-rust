@@ -821,7 +821,16 @@ impl Cpu {
                 // [lr-2] == imm24 >> 16 (retail convention `swi #(n<<16)`).
                 // Routed through Cpu::svc_call (swi.rs); unimplemented numbers
                 // stay a no-op (full BIOS = Step 13).
-                self.svc_call(((w >> 16) & 0xFF) as u8, bus);
+                //
+                // Only when NO real BIOS is loaded: with --bios the SWI vector
+                // at 0x08 transfers control to the real (emibios) handler,
+                // which performs the service itself. Running the native
+                // service too would clobber r0-r3 before the handler reads
+                // them as inputs (double execution -> garbage results; this
+                // was the white-screen cause on the --bios ROM runs).
+                if !bus.has_bios() {
+                    self.svc_call(((w >> 16) & 0xFF) as u8, bus);
+                }
             } else {
                 // ================= data processing =================
                 cost = self.data_processing(w, &mut next);
@@ -1364,7 +1373,11 @@ impl Cpu {
                 cost = 1;
                 // Thumb SWI number = imm8 (bits[7:0]). Routed through
                 // Cpu::svc_call (swi.rs); unimplemented numbers stay a no-op.
-                self.svc_call(imm8 as u8, bus);
+                // Gated like the ARM path: native service only when no real
+                // BIOS is loaded (with --bios the BIOS handler does the work).
+                if !bus.has_bios() {
+                    self.svc_call(imm8 as u8, bus);
+                }
             } else if cond == 0xE {
                 // UDF (permanently undefined) -- treat as NOP
                 cost = 1;

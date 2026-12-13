@@ -79,6 +79,16 @@ pub trait MemBus {
     /// Step 06 HALT mode: a HALTCNT write latched a halt request; the CPU
     /// consumes it at its next instruction boundary. Returns true once.
     fn consume_halt(&mut self) -> bool;
+
+    /// True when a real BIOS image is loaded at 0x00000000. The CPU's SWI
+    /// dispatch runs the BIOS-less native services ONLY when this is false:
+    /// with a real BIOS the SWI vector at 0x08 transfers control to the
+    /// BIOS handler, which performs the service itself (running the native
+    /// service too would clobber r0-r3 before the handler reads them).
+    /// Default false (test buses = BIOS-less native bridge).
+    fn has_bios(&self) -> bool {
+        false
+    }
 }
 
 /// Memory-trace callback (C++ `Bus::setMemTrace` stores one of these).
@@ -1129,6 +1139,10 @@ impl MemBus for Bus {
     }
     fn consume_halt(&mut self) -> bool {
         Bus::consume_halt(self)
+    }
+
+    fn has_bios(&self) -> bool {
+        self.bios_loaded
     }
 }
 
