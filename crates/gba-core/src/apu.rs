@@ -14,6 +14,8 @@
 //!     inside apu.cpp).
 //!   * Savestate (GBASTATE) serialization ships with the savestate module.
 
+use gta_log::{gdebug, gtrace};
+
 pub const MASTER_CLOCK: u32 = 16_777_216; // 16.78 MHz
 pub const SAMPLE_RATE: u32 = 48_000; // matches AudioRing
 
@@ -351,6 +353,12 @@ impl Apu {
     /// MMIO write. Bus routes 0x4000060-0x40000AF here, incl. the CH3 wave
     /// RAM window 0x90-0x9F.
     pub fn on_write(&mut self, a: u32, val: u32, size: u8) {
+        gtrace!(
+            "apu mmio write a=0x{:08X} val=0x{:04X} size={}",
+            a,
+            val,
+            size
+        );
         if !(K_SND_BASE..K_SND_END).contains(&a) {
             return;
         }
@@ -524,6 +532,7 @@ impl Apu {
     /// overflow of the FIFO's selected sound timer (which = 0/1, TM0/TM1) moves
     /// ONE signed 8-bit sample, independent of the Timer IRQ-enable bit.
     pub fn on_timer_overflow(&mut self, which: i32) {
+        gdebug!("apu fifo replay request: timer {}", which);
         if !self.master_en {
             return;
         }

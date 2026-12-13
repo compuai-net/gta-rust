@@ -19,3 +19,22 @@ neu in Rust implementieren.
 - [ ] Phase 7: parity-complete + Release
 
 Siehe `MIGRATION.md` für Details, Risikobewertung und Aufwands-Schätzung.
+
+## Logging (Debugging)
+
+Crate `gta-log` (Workspace-Mitglied) liefert level-basiertes Logging für den Kern:
+
+```rust
+use gta_log::{gdebug, gtrace, init_from_env};
+init_from_env();               // liest GTA_LOG / GTA_LOG_MODULE / GTA_LOG_FILE
+gtrace!("apu mmio write a=0x{:08X}", a);
+```
+
+- Level: `off | error | warn | info | debug | trace` (Default `info`),
+  Makros `gerror!/gwarn!/ginfo!/gdebug!/gtrace!` — disabled Logs kosten nur
+  einen Atomic-Load (heutil-sicher, auch in PPU/CPU-Hot-Pfaden).
+- `GTA_LOG_MODULE=apu` filtert auf Modul-Pfade (Substring).
+- `GTA_LOG_FILE=/tmp/gta.log` schreibt in eine Datei (sonst stderr).
+- `set_cycle_source(|| cpu.cycles())` präft die Zeile mit dem Zyklus-Zähler,
+  z. B. `[DEBUG c=168736375] apu: ...` (Anbindung folgt mit Phase 3/cpu).
+- Demo: `GTA_LOG=trace cargo run -p gta-log --example demo`

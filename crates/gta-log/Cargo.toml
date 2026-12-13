@@ -1,0 +1,6 @@
+[package]
+name = "gta-log"
+description = "Level-based logging for the gta-rust GBA emulator (debugging aid)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
