@@ -1612,8 +1612,18 @@ fn operand2(cpu: &Cpu, w: u32, i: bool) -> (u32, bool) {
             let amt = cpu.r[rs];
             barrel_shift(rm, ty, amt, cpu.flag_c())
         } else {
-            // immediate shift: amount = bits[11:7]. amount==0 => no shift.
+            // immediate shift: amount = bits[11:7] (imm5). ARM DecodeImmShift
+            // (DDI0406C A8.4.3): an imm5 of 0 encodes a shift of 32 for LSR and
+            // ASR -- only LSL treats 0 as "no shift" (ROR#0 is a no-op). Without
+            // this, emibios's `mov r12, r0, asr #32` sign-mask idiom (encoded
+            // imm5=0) decoded as a no-op and corrupted the divide-by-zero path
+            // (|Number| computed wrong -> spurious .div_freeze park under --bios).
             let amt = (w >> 7) & 0x1F;
+            let amt = if amt == 0 && (ty == 1 || ty == 2) {
+                32
+            } else {
+                amt
+            };
             barrel_shift(rm, ty, amt, cpu.flag_c())
         }
     }
@@ -1781,5 +1791,38 @@ mod tests {
         let (v, c) = barrel_shift(0x8000_0000, 2, 32, false);
         assert_eq!(v, 0xFFFF_FFFF); // ASR >= 32
         assert!(c);
+    }
+
+    #[test]
+    fn operand2_imm5_zero_is_shift_by_32() {
+        // ARM DecodeImmShift (DDI0406C A8.4.3): an imm5 of 0 encodes a shift of
+        // 32 for LSR and ASR -- only LSL treats 0 as "no shift". emibios's divide
+        // sign-mask idiom `mov r12, r0, asr #32` (word 0xe1a0c040) relies on this;
+        // decoding it as a no-op corrupted |Number| in the divide-by-zero path and
+        // spuriously froze the CPU under --bios (Div(Number>0, 0) -> .div_freeze).
+        let mut cpu = Cpu::new();
+
+        // ASR #32 (0xe1a0c040). Positive operand distinguishes fix from no-op bug:
+        // no-op would leave 5, the correct shift-by-32 yields the sign mask 0.
+        cpu.r[0] = 5;
+        let (op2, carry) = operand2(&cpu, 0xe1a0c040, false);
+        assert_eq!(op2, 0, "ASR #32 of a positive must be 0, not a no-op");
+        assert!(!carry);
+        cpu.r[0] = 0xFFFF_FFFF; // -1 -> sign mask, carry = Rm[31]
+        let (op2, carry) = operand2(&cpu, 0xe1a0c040, false);
+        assert_eq!(op2, 0xFFFF_FFFF);
+        assert!(carry);
+
+        // LSR #32 (type=LSR, imm5=0 -> 0xe1a0c020): always 0, never a no-op.
+        cpu.r[0] = 0x8000_0001;
+        let (op2, _) = operand2(&cpu, 0xe1a0c020, false);
+        assert_eq!(op2, 0, "LSR #32 must be 0, not a no-op");
+
+        // LSL #0 (type=LSL, imm5=0 -> 0xe1a0c000) is a genuine no-op, carry kept.
+        cpu.r[0] = 0xABCD;
+        cpu.set_flags(false, false, true, false); // C = 1
+        let (op2, carry) = operand2(&cpu, 0xe1a0c000, false);
+        assert_eq!(op2, 0xABCD, "LSL #0 stays a no-op");
+        assert!(carry, "LSL #0 preserves carry");
     }
 }

@@ -1,6 +1,8 @@
 # SWI-Abdeckung: ROM `test_rom.gba` (SWITESTS / SWIT01) vs. gta-rust
 
-Stand: 2026-12-13, HEAD `2392914` + Arbeitsstand dieses Chats.
+Stand: 2026-12-13. Die §1-Tabelle ist ein Snapshot eines frueheren HEAD;
+der aktuelle Implementierungsstand steht in der Git-Historie und in
+`docs/COVERAGE.md`. Siehe §6 fuer die `--bios`-Paritaets-Arbeit dieses Chats.
 ROM: 1 048 576 B, md5 `5127b0d7ede7f41de485ddc6d80b6f6d`, Titel „SWITESTS".
 Boot: ✅ animiertes emibios-Logo + Handoff an ROM-Code (Frame 250 PNG verifiziert);
 Frames 300–600: einfarbiger Screen → ROM-Test-Logik läuft, menü-getrieben.
@@ -109,3 +111,58 @@ Die Testvektoren wurden deshalb **zur Laufzeit** extrahiert:
   Vektoren schlagen fehl**; restauriert → 2/2 grün.
 - completeness-Guard pinnt die Sonderfälle (MIN/-1, 0/0, -1/0, MAX32/-1,
   0x12345/0x12345) gegen versehentliches Trimmen der Tabelle.
+
+
+## 6. BIOS-Paritaet `--bios`: Division-Park behoben (neu, this chat)
+
+Die SWITESTS-ROM wurde gegen das **echte emibios-BIOS** (`gba-cli --bios
+gba_bios.bin`) verifiziert — nicht nur gegen unsere nativen Services.
+
+### 6.1 Doppelausführung von SWIs unter `--bios` (commit `22df1fb`)
+Vor dem Fix wurde bei einem `swi` **immer** der native Dienst (`svc_call`)
+ausgefuehrt — auch wenn das echte BIOS geladen war. Danach sprang die CPU zum
+emibios-Handler (Vektor `0x08`), der die Register r0–r3 bereits korrupt
+vorfand. Fix: `svc_call` nur noch bei `!bus.has_bios()` (neu
+`MemBus::has_bios`, Default `false`). Suite blieb gruenn.
+
+### 6.2 Division-Park: `asr #32` wurde als No-Op decodiert (dieser Chat)
+**Symptom:** Der `--bios`-Boot der ROM fror ein — die CPU parkte dauerhaft bei
+`0x1068: b .` (= emibios `.div_freeze`), Framebuffer blieb hängen.
+
+**Ursache:** emibios berechnet `|Number|` im Divide-by-Zero-Pfad ueber das
+Sign-Mask-Idiom `mov r12, r0, asr #32` (Wort `0xe1a0c040`). Laut ARM
+`DecodeImmShift` (DDI0406C A8.4.3) kodiert `imm5 == 0` fuer **LSR und ASR eine
+Shift-Breite von 32**; nur LSL interpretiert 0 als „keine Verschiebung".
+Unser `operand2` bildet `imm5 == 0` aber uniform auf „no shift" ab, sodass
+`asr #32` r12 = Number (statt der Sign-Maske) ergab. Das-verfaelschte
+`|Number|`: Faelle mit `|Number| <= 1` (die laut emibios sauber zurueckkehren)
+wurden faelschlich als `|Number| >= 2` gewertet und liefen in `.div_freeze`.
+
+**Fix:** `crates/gba-core/src/cpu.rs` `operand2` — der Immediate-Pfad bildet
+`imm5 == 0` + Typ LSR/ASR auf Shift-by-32 ab (analog zum `a >= 32`-Zweig von
+`barrel_shift`). LSL #0 bleibt No-Op (carry erhalten).
+
+**Regression-Gate:** `cpu::tests::operand2_imm5_zero_is_shift_by_32` —
+mutationssicher (positiver ASR-Fall + LSR-Fall unterscheiden den Fix vom No-Op-
+Bug; der emibios-Fall war `Div(Number>0, 0)`).
+
+**Verifikation** (`--bios`, 600 Frames = 168 537 600 Zyklen, Exit 0): Die ROM
+bootet bis ins Test-Menue — „TEST SUITES **231/665**", Suiten je `04/28`, kein
+Freeze. Reproduktion:
+`gba-cli --rom test_rom.gba --bios gba_bios.bin --frames 600 --png out.png`.
+
+### 6.3 Paritaets-Gap No-BIOS vs. `--bios` (offen, Follow-up)
+Derselbe Lauf **ohne** `--bios` (native Services) zeigt **108/544**, Suiten je
+`05/17`. Die Fall-Zahl pro Suite (17 vs. 28) und die Gesamtsummen (544 vs. 665)
+unterscheiden sich damit zwischen dem nativen und dem echten-BIOS-Pfad.
+**Ursache noch nicht aufgeklärt** (vermutlich SWI-abhängige Fall-Enumerierung
+im ROM-Testgeruest) — kein ueberprueffter Befund, als Follow-up markiert.
+Reproduktion: `gba-cli --rom test_rom.gba --frames 600 --png out.png`.
+
+### 6.4 Test-Infra: `cart_save_media_parity` Stack-Overflow (dieser Chat)
+Beim Suite-Lauf ueberlief `cart_save_media_parity` den Test-Thread-Stack: auf
+`*-unknown-linux-musl` haben spawned Threads eine kleine Default-Stack, auf die
+das ~554-KB-`Machine` nicht passt. **Vorbestehend** (reproduziert auch mit
+zurueckgesetztem operand2-Fix — kein Impact dieses Chats). Fix: Body in einen
+64-MB-Stack-Thread gepackt (Pattern wie `cart_persistence`). Suite danach
+**165/165 gruen** (`cargo test --workspace`).
