@@ -7,6 +7,7 @@
 //! `mmio_table.inc` (copied to `crates/gba-tests/data/`).
 
 use gba_core::bus::{Bus, MemBus, MemTrace};
+use gba_core::cart_save::CartMedia;
 use gba_core::mmio::{Mmio, MmioAccess, IO_BASE, KTABLE};
 
 const PC: u32 = 0x0800_0000;
@@ -414,11 +415,26 @@ fn open_bus_and_cart_stubs() {
     );
     assert_eq!(bus.read8(0x0C000000, PC, false), 0);
     assert_eq!(bus.read32(0x00004000, PC, false), 0, "past BIOS shim -> 0");
-    // Cart SRAM window (no media): reads 0x00, writes ignored (Phase 5 seam).
+    // Cart SRAM window: media None -> reads 0x00; the first WRITE sniffs
+    // SRAM and stores (Phase 5, C++ parity: sniff happens on writes only).
     assert_eq!(bus.read32(0x0E000000, PC, false), 0);
     assert_eq!(bus.read8(0x0E00FFFF, PC, false), 0);
+    assert_eq!(
+        bus.cart_save().media(),
+        CartMedia::None,
+        "reads do NOT sniff (C++)"
+    );
     bus.write8(0x0E000000, 0xFF, PC);
-    assert_eq!(bus.read8(0x0E000000, PC, false), 0);
+    assert_eq!(
+        bus.cart_save().media(),
+        CartMedia::Sram,
+        "write sniffs SRAM"
+    );
+    assert_eq!(
+        bus.read8(0x0E000000, PC, false),
+        0xFF,
+        "SRAM stores the write (fresh store = 0xFF erased)"
+    );
     // EEPROM DMA3 window: idle poll returns bit0=1 (GBATEK).
     assert_eq!(bus.read16(0x0DFFFF00, PC, false), 1);
     assert_eq!(
@@ -426,8 +442,10 @@ fn open_bus_and_cart_stubs() {
         0x00010001,
         "two idle pops like C++"
     );
-    bus.write32(0x0DFFFF00, 0x1234, PC); // no panic; media engine is Phase 5
-                                         // CARTCNT (Step 11): default 1 = unlocked, truncates to 8-bit.
+    // Write on the EEPROM window sniffs Eeprom4K and feeds the bitstream
+    // (two halfword pops, C++ write32 parity); reads keep polling ready=1.
+    bus.write32(0x0DFFFF00, 0x1234, PC);
+    // CARTCNT (Step 11): default 1 = unlocked, truncates to 8-bit.
     assert_eq!(bus.read16(0x040000F8, PC, false), 1);
     bus.write16(0x040000F8, 0x0081, PC);
     assert_eq!(

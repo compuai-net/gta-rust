@@ -149,6 +149,32 @@ PPU (1.117), APU (975), Bus (1.662) — zusammen ~9.900 Zeilen Zyklus-exakter Lo
 - Savestate-Round-Trip-Test (byte-identisch) portiert.
 - Verifikation: `cart_sram/cart_flash/cart_eeprom` (stateful, separat wie im
   C++-Repo), Savestate-Tests.
+- **Status 5 (2026-12-13):** `cart_save.rs` (SRAM/Flash-CFI/EEPROM 4K+8K inkl.
+  DMA3-Window `0x0DFFFF00`, CARTCNT-Sniffing, `.sav` load/flush) und
+  `savestate.rs`-Serialisierung (CPU/Bus/PPU/APU + Timer + Cart, GBASTATE
+  v2, little-endian field-wise) portiert; Timer-Block war bereits Phase 2/3
+  fertig (timerscroll-Golden).
+  - `cart_save.rs`-Test: **96/96 Checks** — byte-identische Check-Zahl zum
+    C++-Referenz-Binary (`gba_cart_tests`: „96 checks, 0 failures", live
+    verifiziert).
+  - `savestate_rt.rs`: 11/11 Checks, 1:1 zum C++-Harness
+    (`gba_savestate_tests scroll.gba`: identische Diagnose — Blob 565.993 B,
+    8.360 px Dynamik, identische Fehlermeldungen für
+    wrong-version/bad-magic/truncated).
+  - `savestate_blob_parity.rs`: **SHA256-identisch** — der Blob bei Frame 100
+    von scroll.gba (Zyklus 28.089.601) ist byte-for-byte gleich dem
+    C++-CLI-`--save-state`-Output (`golden/savestate_scroll_f100.bin`,
+    `cmp -l` = 0 Diff-Bytes).
+  - `cart_persistence.rs`: GREEN→BLUE→BLUE je Medium (15 Checks) —
+    Äquivalent zum C++-`run-tests.sh`-Acceptance-Paar.
+  - Zwei Portierungs-Funde: (1) EEPROM-Ignore-Bit-Check war als `b == 1`
+    transkribiert (C++: `CHECK(b == 0)`) — korrigiert. (2) DMA3-Testaddressen
+    `0x4000_00D4` (8 Stellen) statt `0x0400_00D4` (7 Stellen, DMA_BASE
+    `0x040000B0`) — Adress-Gruppen-Lesson, im Testkommentar vermerkt.
+  - Stack-Hinweis: `Machine` ≈ 554 KB; Tests laufen auf 64-MB-Stack-Threads
+    (der Harness-Default-Stack kann mehrere concurrent Machines nicht tragen —
+    first-run overflow in `cart_persistence`).
+  - Suite: **75/75 grün**, clippy 0, fmt sauber.
 
 ### Phase 6 — Frontends: CLI/GUI/API (~1 Woche, rust-idiomatisch)
 - **API:** `gba.h`-C-API entfällt weitgehend → native Rust-API

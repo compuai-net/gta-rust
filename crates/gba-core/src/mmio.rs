@@ -331,3 +331,17 @@ impl Mmio {
         KTABLE.len()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Savestate (Step 12 / Phase 5): the registry bytes only -- `covered` is
+// rebuilt from KTABLE in the constructor (C++ comment kept 1:1).
+// ---------------------------------------------------------------------------
+impl Mmio {
+    pub fn save_state(&self, w: &mut crate::savestate::Writer) {
+        w.bytes(&self.regs);
+    }
+    pub fn load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        r.bytes(&mut self.regs); // covered is rebuilt from the table in new()
+        r.ok()
+    }
+}

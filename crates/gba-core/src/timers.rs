@@ -154,3 +154,35 @@ impl Timers {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Savestate (Step 12 / Phase 5): GBASTATE payload -- field order 1:1 the C++
+// `Timers::saveState`/`loadState` member implementations.
+// ---------------------------------------------------------------------------
+impl Timers {
+    pub fn save_state(&self, w: &mut crate::savestate::Writer) {
+        for &v in self.ovf_total.iter() {
+            w.u64(v);
+        }
+        for t in self.t.iter() {
+            w.u16(t.reload);
+            w.u16(t.ctrl);
+            w.u16(t.counter);
+            w.u64(t.acc);
+            w.u64(t.overflows);
+        }
+    }
+    pub fn load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        for slot in self.ovf_total.iter_mut() {
+            *slot = r.u64();
+        }
+        for t in self.t.iter_mut() {
+            t.reload = r.u16();
+            t.ctrl = r.u16();
+            t.counter = r.u16();
+            t.acc = r.u64();
+            t.overflows = r.u64();
+        }
+        r.ok()
+    }
+}

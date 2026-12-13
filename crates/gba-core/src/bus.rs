@@ -35,12 +35,12 @@
 //! Every access runs `dma_drain` first (C++ `dma_.drain(a)` at the top of all
 //! six accessors). The PPU DISPSTAT/VCOUNT hooks read the end-of-step sync
 //! snapshot (see [`Bus::set_ppu_sync`] + the ppu.rs module docs); the C++
-//! reads the PPU live through the same pointer. The cart-media engine is the
-//! remaining Phase 5 seam.
+//! reads the PPU live through the same pointer. The cart-media engine
+//! ([`CartSave`], Phase 5) owns the 0x0E/0x0D cart windows and CARTCNT.
 //!
 //! The sound window (0x04000060..0x040000AF) IS routed to the ported APU
 //! when one is attached ([`Bus::attach_apu`]), exactly like the C++ `apu_`
-//! hook; CARTCNT (0x040000F8) is a faithful 8-bit register stub (C++
+//! hook; CARTCNT (0x040000F8) lives inside [`CartSave`] (C++
 //! `CartSave::cartCnt_` defaults to 1 = unlocked).
 //!
 //! # Documented deviations from the C++ reference
@@ -53,10 +53,10 @@
 //!   dereferences a null/empty buffer (UB).
 
 use crate::apu::Apu;
+use crate::cart_save::CartSave;
 use crate::dma::{Dma, DMA_BASE, DMA_SPAN};
 use crate::mmio::Mmio;
 use crate::timers::Timers;
-use gta_log::gtrace;
 
 /// Memory bus interface used by the CPU interpreter (C++ `Bus` public API).
 ///
@@ -216,9 +216,10 @@ pub struct Bus {
     /// ppu.rs module docs; refreshed at the end of every `Ppu::step`).
     ppu_flags: u16,
     ppu_line: i32,
-    /// CARTCNT (Step 11): C++ `CartSave::cartCnt_` defaults to 1 = unlocked
-    /// (no HW protect exists). Media protection lands in Phase 5.
-    cart_cnt: u8,
+    /// Cartridge backup engine (Step 11 / Phase 5): C++ `Bus` owns
+    /// `CartSave cartSave_` incl. the CARTCNT register (default 1 = unlocked,
+    /// no HW protect exists).
+    cart: CartSave,
     halt_req: bool,
     keys: u16,
 }
@@ -246,7 +247,7 @@ impl Bus {
             timers: Timers::new(),
             ppu_flags: 0,
             ppu_line: 0,
-            cart_cnt: 1,
+            cart: CartSave::new(),
             halt_req: false,
             keys: 0,
         }
@@ -306,7 +307,15 @@ impl Bus {
 
     /// Step 11: CARTCNT register value (default 1 = unlocked).
     pub fn cart_cnt(&self) -> u8 {
-        self.cart_cnt
+        self.cart.cart_cnt()
+    }
+
+    /// The cartridge backup engine (C++ `Bus::cartSave()`).
+    pub fn cart_save(&self) -> &CartSave {
+        &self.cart
+    }
+    pub fn cart_save_mut(&mut self) -> &mut CartSave {
+        &mut self.cart
     }
 
     /// Device hook: set IF flag bits (OR) -- C++ `Bus::raiseIrq`.
@@ -497,9 +506,9 @@ impl Bus {
         if (0x0400_00B0..0x0400_00E0).contains(&a) {
             return self.dma_on_read(a, 4);
         }
-        // CARTCNT (Step 11): faithful register.
+        // CARTCNT (Step 11): faithful register (lives in CartSave).
         if a == 0x0400_00F8 {
-            return u32::from(self.cart_cnt);
+            return u32::from(self.cart.cart_cnt());
         }
         self.mmio.read(a, 4).unwrap_or(0)
     }
@@ -527,7 +536,7 @@ impl Bus {
             return self.dma_on_read(a, 2) as u16;
         }
         if a == 0x0400_00F8 {
-            return u32::from(self.cart_cnt) as u16;
+            return u32::from(self.cart.cart_cnt()) as u16;
         }
         self.mmio.read(a, 2).unwrap_or(0) as u16
     }
@@ -553,7 +562,7 @@ impl Bus {
             return self.dma_on_read(a, 1) as u8;
         }
         if a == 0x0400_00F8 {
-            return self.cart_cnt;
+            return self.cart.cart_cnt();
         }
         self.mmio.read(a, 1).unwrap_or(0) as u8
     }
@@ -581,7 +590,7 @@ impl Bus {
                 }
             }
             if !routed && a == 0x0400_00F8 {
-                self.cart_cnt = val as u8; // Step 11: CARTCNT
+                self.cart.set_cart_cnt(val as u8); // Step 11: CARTCNT
                 routed = true;
             }
             if !routed {
@@ -873,10 +882,12 @@ impl Bus {
         } else if is_rom(a) {
             self.rom_word(a)
         } else if is_cart_sram(a) {
-            // CartSave media None -> read8 0x00 ("open-bus style").
-            0
+            self.cart.read32(a) // Step 11 (Phase 5): media None -> 0
         } else if is_cart_eep(a) {
-            self.eeprom_idle_pop() | (self.eeprom_idle_pop() << 16)
+            // C++: eepromDmaRead() | (eepromDmaRead() << 16) -- two pops.
+            let lo = self.cart.eeprom_dma_read();
+            let hi = self.cart.eeprom_dma_read();
+            u32::from(lo) | (u32::from(hi) << 16)
         } else {
             0 // open-bus regions: 0 (OPEN_BUS = 0 in the C++ reference)
         };
@@ -912,9 +923,9 @@ impl Bus {
         } else if is_rom(a) {
             self.rom_word(a) as u16
         } else if is_cart_sram(a) {
-            0
+            self.cart.read16(a)
         } else if is_cart_eep(a) {
-            self.eeprom_idle_pop() as u16
+            self.cart.eeprom_dma_read()
         } else {
             0
         };
@@ -945,9 +956,9 @@ impl Bus {
         } else if is_rom(a) {
             self.rom_byte(a)
         } else if is_cart_sram(a) {
-            0 // CartSave media None: open-bus style 0x00 (Phase 5 media)
+            self.cart.read8(a) // media None: open-bus style 0x00
         } else if is_cart_eep(a) {
-            self.eeprom_idle_pop() as u8 // idle poll: bit0 = 1 (GBATEK)
+            self.cart.eeprom_dma_read() as u8 // idle poll: bit0 = 1 (GBATEK)
         } else {
             0
         };
@@ -955,13 +966,6 @@ impl Bus {
             self.trace_emit(a, u32::from(v), 1, pc, false);
         }
         v
-    }
-
-    /// EEPROM DMA3 idle pop: C++ `eepromDmaRead()` returns 1 when no EEPROM
-    /// media is attached ("ready / idle (GBATEK poll: bit0 = 1)"). The
-    /// bitstream engine lands in Phase 5.
-    fn eeprom_idle_pop(&self) -> u32 {
-        1
     }
 
     pub fn write32(&mut self, a: u32, v: u32, pc: u32) {
@@ -983,20 +987,13 @@ impl Bus {
         } else if is_oam(a) {
             put_word(&mut self.oam, (a & 0x3FF) as usize, v);
         } else if is_cart_sram(a) {
-            // C++: sniff(a) + write32 -- media logic lands in Phase 5.
-            gtrace!(
-                "cart seam: SRAM window write addr={:#010x} val={:#010x} (Phase 5)",
-                a,
-                v
-            );
+            self.cart.sniff(a); // Step 11: media sniff (writes only)
+            self.cart.write32(a, v);
         } else if is_cart_eep(a) {
-            // C++: sniff + eepromDmaWrite(low) + eepromDmaWrite(high) --
-            // no-ops without EEPROM media; Phase 5 lands the bitstream.
-            gtrace!(
-                "cart seam: EEPROM DMA write addr={:#010x} val={:#010x} (Phase 5)",
-                a,
-                v
-            );
+            self.cart.sniff(a);
+            // C++: eepromDmaWrite(low half) then eepromDmaWrite(high half).
+            self.cart.eeprom_dma_write(v as u16);
+            self.cart.eeprom_dma_write((v >> 16) as u16);
         }
         // ROM writes: ignored.
         self.trace_emit(a, v, 4, pc, true);
@@ -1021,17 +1018,11 @@ impl Bus {
         } else if is_oam(a) {
             put_half(&mut self.oam, (a & 0x3FF) as usize, v);
         } else if is_cart_sram(a) {
-            gtrace!(
-                "cart seam: SRAM window write addr={:#010x} val={:#010x} (Phase 5)",
-                a,
-                u32::from(v)
-            );
+            self.cart.sniff(a); // Step 11
+            self.cart.write16(a, v);
         } else if is_cart_eep(a) {
-            gtrace!(
-                "cart seam: EEPROM DMA write addr={:#010x} val={:#010x} (Phase 5)",
-                a,
-                u32::from(v)
-            );
+            self.cart.sniff(a);
+            self.cart.eeprom_dma_write(v);
         }
         // ROM writes: ignored.
         self.trace_emit(a, u32::from(v), 2, pc, true);
@@ -1061,17 +1052,11 @@ impl Bus {
         } else if is_oam(a) {
             self.oam[(a & 0x3FF) as usize] = v;
         } else if is_cart_sram(a) {
-            gtrace!(
-                "cart seam: SRAM window write addr={:#010x} val={:#010x} (Phase 5)",
-                a,
-                u32::from(v)
-            );
+            self.cart.sniff(a); // Step 11
+            self.cart.write8(a, v);
         } else if is_cart_eep(a) {
-            gtrace!(
-                "cart seam: EEPROM DMA write addr={:#010x} val={:#010x} (Phase 5)",
-                a,
-                u32::from(v)
-            );
+            self.cart.sniff(a);
+            self.cart.eeprom_dma_write(u16::from(v));
         }
         // ROM writes: ignored.
         self.trace_emit(a, u32::from(v), 1, pc, true);
@@ -1102,5 +1087,78 @@ impl MemBus for Bus {
     }
     fn consume_halt(&mut self) -> bool {
         Bus::consume_halt(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Savestate (Step 12 / Phase 5): GBASTATE payload -- field order 1:1 the C++
+// `Bus::saveState`/`loadState` member implementations. The cartridge ROM is
+// intentionally NOT serialized (reloaded from the ROM path; immutable). The
+// PPU sync snapshot (ppu_flags/ppu_line) is Rust-internal state rebuilt by
+// Machine::load_state_blob (the C++ reads the PPU live). The APU travels in
+// its OWN section (Rust: the Bus owns the single Apu instance) via
+// apu_save_state/apu_load_state -- the blob layout stays the C++ v2 layout.
+// ---------------------------------------------------------------------------
+impl Bus {
+    pub fn save_state(&self, w: &mut crate::savestate::Writer) {
+        w.bytes(&self.ewram);
+        w.bytes(&self.iwram);
+        w.bytes(&self._reserved);
+        for &p in self.palette.iter() {
+            w.u16(p);
+        }
+        w.bytes(&self.vram);
+        w.bytes(&self.oam);
+        self.mmio.save_state(w);
+        w.u8(self.halt_req as u8);
+        self.dma.save_state(w);
+        self.timers.save_state(w);
+        self.cart.save_state(w);
+    }
+
+    pub fn load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        r.bytes(&mut self.ewram);
+        r.bytes(&mut self.iwram);
+        r.bytes(&mut self._reserved);
+        for i in 0..self.palette.len() {
+            self.palette[i] = r.u16();
+        }
+        r.bytes(&mut self.vram);
+        r.bytes(&mut self.oam);
+        if !self.mmio.load_state(r) {
+            return false;
+        }
+        self.halt_req = r.u8() & 1 != 0;
+        if !self.dma.load_state(r) {
+            return false;
+        }
+        if !self.timers.load_state(r) {
+            return false;
+        }
+        if !self.cart.load_state(r) {
+            return false;
+        }
+        r.ok()
+    }
+
+    /// APU payload for its own GBASTATE section (C++ passes the standalone
+    /// `Apu&` to savestate::save; Rust: the Bus owns the instance). A Bus
+    /// without an attached APU serializes a DEFAULT Apu payload -- the blob
+    /// stays well-formed and deterministic.
+    pub fn apu_save_state(&self, w: &mut crate::savestate::Writer) {
+        match &self.apu {
+            Some(a) => a.save_state(w),
+            None => Apu::default().save_state(w),
+        }
+    }
+
+    pub fn apu_load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        if self.apu.is_none() {
+            self.apu = Some(Apu::new());
+        }
+        match self.apu.as_mut() {
+            Some(a) => a.load_state(r),
+            None => false,
+        }
     }
 }

@@ -19,11 +19,10 @@
 //!   as an explicit `&mut Bus` argument to `step()` (Phase 4). The Bus keeps
 //!   a DISPSTAT/VCOUNT sync snapshot refreshed at the end of every PPU step
 //!   (ppu.rs module docs) instead of the C++ live pointer read.
-//! * `.sav` handling (C++ `bus.cartSave()` load/force) is a Phase 5 seam.
-//!   With the DEFAULT SavOpts the C++ boot's only effects are resolving
-//!   `savPath` and a failed `loadFile` (no .sav present) -> `sav_loaded =
-//!   false`; the Rust boot reproduces exactly that observable state. Force
-//!   options are ignored until Phase 5 (documented in `boot`).
+//! * `.sav` handling (C++ `Machine::boot` force/loadFile + gba_run
+//!   auto-save) is ported (Phase 5): boot() applies the force option and
+//!   loads an existing .sav (authoritative); [`Machine::flush_sav`] is the
+//!   explicit auto-save seam (C++ gba_run does it on clean exit).
 
 use crate::apu::Apu;
 use crate::audio::AudioRing;
@@ -37,8 +36,8 @@ use crate::ppu::{self, Ppu};
 pub struct SavOpts {
     /// "" -> romPath + ".sav".
     pub path: String,
-    /// "" / "auto" -> sniff; else sram/flash/eeprom4k/eeprom8k/none.
-    /// PHASE 5 SEAM: ignored until the cart-save port lands.
+    /// "" / "auto" -> sniff; else sram/flash/eeprom4k/eeprom8k/none
+    /// (C++ `SavOpts::forceType`, wired in boot() since Phase 5).
     pub force_type: String,
     pub force_size: u32,
 }
@@ -101,17 +100,20 @@ impl Machine {
         }
         self.cart.parse(self.bus.rom());
 
-        // Step 11: cartridge backup (.sav). PHASE 5 SEAM: media selection
-        // (existing .sav authoritative > force > lazy sniff) is not ported
-        // yet; the default path resolves savPath exactly like C++ and
-        // reports sav_loaded = false (the C++ loadFile fails without a
-        // .sav file -- same observable state).
+        // Step 11: cartridge backup (.sav). Media selection order (C++
+        // machine.cpp): existing .sav (authoritative) > --save force > lazy
+        // sniff on the first cart write (inside CartSave::sniff).
         self.sav_path = if sav.path.is_empty() {
             format!("{}.sav", rom_path)
         } else {
             sav.path.clone()
         };
-        self.sav_loaded = false;
+        let force_valid = !sav.force_type.is_empty() && sav.force_type != "auto";
+        if force_valid {
+            let m = crate::cart_save::CartMedia::parse(&sav.force_type);
+            self.bus.cart_save_mut().force_media(m, sav.force_size);
+        }
+        self.sav_loaded = self.bus.cart_save_mut().load_file(&self.sav_path);
 
         // Step 06: real boot, BIOS-less hand-off (exact former gba_run
         // sequence): regs 0, SVC... (see C++ comment); GBATEK SP_svc
@@ -230,6 +232,50 @@ impl Machine {
     /// The PPU's 240x160 RGB555 words (Step 06). C++ `Machine::fb`.
     pub fn fb(&self) -> &[u32; K_FB_W * K_FB_H] {
         self.ppu.fb()
+    }
+
+    /// Step 11 auto-save seam: the C++ `gba_run` writes the .sav on clean
+    /// exit when the cart media was written. Returns true when a file write
+    /// happened (dirty media AND the write succeeded).
+    pub fn flush_sav(&mut self) -> bool {
+        let path = self.sav_path.clone();
+        let cart = self.bus.cart_save_mut();
+        if cart.dirty() {
+            cart.save_file(&path)
+        } else {
+            false
+        }
+    }
+
+    /// Step 12: serialize the full machine state (C++ `savestate::save`).
+    pub fn save_state_blob(&mut self) -> Vec<u8> {
+        let mut w = crate::savestate::Writer::new();
+        crate::savestate::save(&mut self.bus, &self.cpu, &self.ppu, &mut w);
+        w.buf
+    }
+
+    /// Step 12: restore a blob (C++ `savestate::load`). Rust divergence: the
+    /// Bus PPU sync snapshot is rebuilt right after a successful load (the
+    /// C++ reads the PPU live through a pointer; without the resync the first
+    /// CPU instruction boundary would see stale DISPSTAT/VCOUNT).
+    pub fn load_state_blob(&mut self, blob: &[u8]) -> Result<(), String> {
+        crate::savestate::load(&mut self.bus, &mut self.cpu, &mut self.ppu, blob)?;
+        self.bus
+            .set_ppu_sync(self.ppu.dispstat_flags(), self.ppu.line());
+        Ok(())
+    }
+
+    /// Step 12: C++ `savestate::saveFile`.
+    pub fn save_state_file(&mut self, path: &str) -> Result<(), String> {
+        crate::savestate::save_file(path, &mut self.bus, &self.cpu, &self.ppu)
+    }
+
+    /// Step 12: C++ `savestate::loadFile` (incl. the snapshot resync of
+    /// [`Machine::load_state_blob`]).
+    pub fn load_state_file(&mut self, path: &str) -> Result<(), String> {
+        let blob = std::fs::read(path)
+            .map_err(|_| format!("savestate: cannot open '{}' for read", path))?;
+        self.load_state_blob(&blob)
     }
 }
 

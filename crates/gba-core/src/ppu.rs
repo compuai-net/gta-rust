@@ -860,3 +860,35 @@ fn render_objs(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Savestate (Step 12 / Phase 5): GBASTATE payload -- field order 1:1 the C++
+// `Ppu::saveState`/`loadState` member implementations. NOTE: the Bus PPU sync
+// snapshot is NOT part of this payload (Rust divergence -- Machine rebuilds it
+// after load; the C++ reads the PPU live through a pointer).
+// ---------------------------------------------------------------------------
+impl Ppu {
+    pub fn save_state(&self, w: &mut crate::savestate::Writer) {
+        for &px in self.fb.iter() {
+            w.u32(px);
+        }
+        w.i32(self.line);
+        w.i32(self.cyc);
+        w.u32(self.total);
+        w.u16(self.flags);
+        w.u8((self.irq_done as u8) | ((self.flag_done as u8) << 1));
+    }
+    pub fn load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        for slot in self.fb.iter_mut() {
+            *slot = r.u32();
+        }
+        self.line = r.i32();
+        self.cyc = r.i32();
+        self.total = r.u32();
+        self.flags = r.u16();
+        let f = r.u8();
+        self.irq_done = f & 1 != 0;
+        self.flag_done = f & 2 != 0;
+        r.ok()
+    }
+}

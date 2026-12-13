@@ -18,6 +18,7 @@ pub mod apu;
 pub mod audio;
 pub mod bus;
 pub mod cart;
+pub mod cart_save;
 pub mod cpu;
 pub mod dma;
 pub mod machine;

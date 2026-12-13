@@ -159,6 +159,11 @@ struct PsgCh3 {
     bank: u8,        // NR30 bit 6: playing bank select
     two_banks: bool, // NR30 bit 5
     length: u8,      // NR31 bits 0-7
+    /// C++ `PsgCh3::lengthFlag` (NR34 bit 14): the C++ declares and
+    /// SERIALIZES it in the savestate but never sets it anywhere (dead
+    /// field). Kept 1:1 so the GBASTATE-v2 blob layout stays byte-compatible
+    /// with the C++ format (always false here).
+    length_flag: bool,
     vol_sel: u8,     // NR32 bits 13-14: 0=mute 1=100% 2=50% 3=25%
     force_vol: bool, // NR32 bit 15: force 75%
     rate: u16,       // NR33 bits 0-10
@@ -899,5 +904,196 @@ fn lane_count(size: u8) -> usize {
         2
     } else {
         1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Savestate (Step 12 / Phase 5): GBASTATE payload -- field order 1:1 the C++
+// `Apu::saveState`/`loadState` member implementations (savestate.cpp), incl.
+// the dead CH3 lengthFlag bit (PsgCh3::length_flag doc comment).
+// ---------------------------------------------------------------------------
+impl Apu {
+    pub fn save_state(&self, w: &mut crate::savestate::Writer) {
+        w.u16(self.snd_cnt_l);
+        w.u16(self.snd_cnt_h);
+        w.u16(self.snd_cnt_x);
+        w.u16(self.snd_bias);
+        w.u8(self.master_en as u8);
+        w.u8(self.on_flags);
+        for &v in self.ch_cnt.iter() {
+            w.u16(v);
+        }
+        let fifo = |w: &mut crate::savestate::Writer, f: &SoundFifo| {
+            w.bytes(&f.data);
+            w.u32(f.head);
+            w.u32(f.tail);
+            w.u32(f.count);
+        };
+        fifo(w, &self.fifo_a);
+        fifo(w, &self.fifo_b);
+        w.i16(self.fifo_cur_a);
+        w.i16(self.fifo_cur_b);
+        w.u64(self.sample_count);
+        let env = |w: &mut crate::savestate::Writer, e: &PsgEnv| {
+            w.u8(e.period);
+            w.u8(e.dir);
+            w.u8(e.init);
+            w.u8(e.vol);
+            w.u32(e.acc);
+        };
+        let len = |w: &mut crate::savestate::Writer, l: &PsgLen| {
+            w.u8(l.value);
+            w.u8(l.flag as u8);
+            w.u32(l.acc);
+        };
+        let tone = |w: &mut crate::savestate::Writer, t: &PsgTone| {
+            w.u16(t.freq);
+            w.u8(t.duty);
+            env(w, &t.env);
+            len(w, &t.len);
+            w.u8((t.started as u8) | ((t.off as u8) << 1));
+            w.u32(t.phase);
+            w.u32(t.tone_inc);
+            w.u8(t.sweep_shift);
+            w.u8(t.sweep_time);
+            w.u8(t.sweep_dir);
+            w.u32(t.sweep_acc);
+        };
+        tone(w, &self.ch1);
+        tone(w, &self.ch2);
+        {
+            // CH3
+            let c = &self.ch3;
+            w.u8((c.enabled as u8)
+                | ((c.two_banks as u8) << 1)
+                | ((c.length_flag as u8) << 2)
+                | ((c.force_vol as u8) << 3));
+            w.u8(c.bank);
+            w.u8(c.length);
+            w.u8(c.vol_sel);
+            w.u16(c.rate);
+            w.u8((c.started as u8) | ((c.off as u8) << 1));
+            len(w, &c.len);
+            w.u32(c.length_acc);
+            w.u32(c.digit_acc);
+            w.u32(c.digit_inc);
+            w.u64(c.sh_lo);
+            w.u64(c.sh_hi);
+            w.u8(c.cur_bank);
+            w.u32(c.digits_played);
+            w.bytes(&c.wave_ram[0]);
+            w.bytes(&c.wave_ram[1]);
+        }
+        {
+            // CH4
+            let c = &self.ch4;
+            w.u8(c.div_r);
+            w.u8((c.width7 as u8) | ((c.started as u8) << 1) | ((c.off as u8) << 2));
+            w.u8(c.shift_s);
+            env(w, &c.env);
+            len(w, &c.len);
+            w.u32(c.length_acc);
+            w.u32(c.noise_acc);
+            w.u32(c.noise_inc);
+            w.u16(c.lfsr);
+            w.u8(c.noise_out);
+        }
+    }
+
+    pub fn load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        self.snd_cnt_l = r.u16();
+        self.snd_cnt_h = r.u16();
+        self.snd_cnt_x = r.u16();
+        self.snd_bias = r.u16();
+        self.master_en = r.u8() & 1 != 0;
+        self.on_flags = r.u8();
+        for slot in self.ch_cnt.iter_mut() {
+            *slot = r.u16();
+        }
+        let fifo = |r: &mut crate::savestate::Reader, f: &mut SoundFifo| {
+            r.bytes(&mut f.data);
+            f.head = r.u32();
+            f.tail = r.u32();
+            f.count = r.u32();
+        };
+        fifo(r, &mut self.fifo_a);
+        fifo(r, &mut self.fifo_b);
+        self.fifo_cur_a = r.i16();
+        self.fifo_cur_b = r.i16();
+        self.sample_count = r.u64();
+        let env = |r: &mut crate::savestate::Reader, e: &mut PsgEnv| {
+            e.period = r.u8();
+            e.dir = r.u8();
+            e.init = r.u8();
+            e.vol = r.u8();
+            e.acc = r.u32();
+        };
+        let len = |r: &mut crate::savestate::Reader, l: &mut PsgLen| {
+            l.value = r.u8();
+            l.flag = r.u8() & 1 != 0;
+            l.acc = r.u32();
+        };
+        let tone = |r: &mut crate::savestate::Reader, t: &mut PsgTone| {
+            t.freq = r.u16();
+            t.duty = r.u8();
+            env(r, &mut t.env);
+            len(r, &mut t.len);
+            let f = r.u8();
+            t.started = f & 1 != 0;
+            t.off = f & 2 != 0;
+            t.phase = r.u32();
+            t.tone_inc = r.u32();
+            t.sweep_shift = r.u8();
+            t.sweep_time = r.u8();
+            t.sweep_dir = r.u8();
+            t.sweep_acc = r.u32();
+        };
+        tone(r, &mut self.ch1);
+        tone(r, &mut self.ch2);
+        {
+            // CH3
+            let f = r.u8();
+            self.ch3.enabled = f & 1 != 0;
+            self.ch3.two_banks = f & 2 != 0;
+            self.ch3.length_flag = f & 4 != 0;
+            self.ch3.force_vol = f & 8 != 0;
+            self.ch3.bank = r.u8();
+            self.ch3.length = r.u8();
+            self.ch3.vol_sel = r.u8();
+            self.ch3.rate = r.u16();
+            let f = r.u8();
+            self.ch3.started = f & 1 != 0;
+            self.ch3.off = f & 2 != 0;
+            len(r, &mut self.ch3.len);
+            self.ch3.length_acc = r.u32();
+            self.ch3.digit_acc = r.u32();
+            self.ch3.digit_inc = r.u32();
+            self.ch3.sh_lo = r.u64();
+            self.ch3.sh_hi = r.u64();
+            self.ch3.cur_bank = r.u8();
+            self.ch3.digits_played = r.u32();
+            let mut flat = [0u8; 32];
+            r.bytes(&mut flat);
+            self.ch3.wave_ram[0].copy_from_slice(&flat[0..16]);
+            self.ch3.wave_ram[1].copy_from_slice(&flat[16..32]);
+        }
+        {
+            // CH4
+            let c = &mut self.ch4;
+            c.div_r = r.u8();
+            let f = r.u8();
+            c.width7 = f & 1 != 0;
+            c.started = f & 2 != 0;
+            c.off = f & 4 != 0;
+            c.shift_s = r.u8();
+            env(r, &mut c.env);
+            len(r, &mut c.len);
+            c.length_acc = r.u32();
+            c.noise_acc = r.u32();
+            c.noise_inc = r.u32();
+            c.lfsr = r.u16();
+            c.noise_out = r.u8();
+        }
+        r.ok()
     }
 }

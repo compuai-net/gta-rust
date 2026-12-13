@@ -129,3 +129,29 @@ impl Dma {
 pub const DMA_BASE: u32 = 0x0400_00B0;
 /// 4 channels * 12 bytes (C++ `kDmaSpan`).
 pub const DMA_SPAN: u32 = 48;
+
+// ---------------------------------------------------------------------------
+// Savestate (Step 12 / Phase 5): GBASTATE payload -- field order 1:1 the C++
+// `Dma::saveState`/`loadState` member implementations.
+// ---------------------------------------------------------------------------
+impl Dma {
+    pub fn save_state(&self, w: &mut crate::savestate::Writer) {
+        for c in self.ch.iter() {
+            w.u32(c.sad);
+            w.u32(c.dad);
+            w.u16(c.cnt_l);
+            w.u16(c.cnt_h);
+            w.u8(c.queued as u8);
+        }
+    }
+    pub fn load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        for c in self.ch.iter_mut() {
+            c.sad = r.u32();
+            c.dad = r.u32();
+            c.cnt_l = r.u16();
+            c.cnt_h = r.u16();
+            c.queued = r.u8() & 1 != 0;
+        }
+        r.ok()
+    }
+}

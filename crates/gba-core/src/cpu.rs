@@ -1603,6 +1603,56 @@ fn halt_debug() -> bool {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Savestate (Step 12 / Phase 5): GBASTATE payload -- field order 1:1 the C++
+// `Cpu::saveState`/`loadState` member implementations (savestate.cpp).
+// ---------------------------------------------------------------------------
+impl Cpu {
+    pub fn save_state(&self, w: &mut crate::savestate::Writer) {
+        for &v in self.r.iter() {
+            w.u32(v);
+        }
+        w.u32(self.cpsr);
+        w.u8(self.thumb as u8);
+        w.u64(self.cycles);
+        for &v in self.spsr_bank.iter() {
+            w.u32(v);
+        }
+        for &v in self.r14_bank.iter() {
+            w.u32(v);
+        }
+        for &v in self.sp_bank.iter() {
+            w.u32(v); // Step 14b: per-mode SP bank
+        }
+        w.u8((self.ime as u8) | ((self.ei_pending as u8) << 1) | ((self.halted as u8) << 2));
+        w.u32(self.vector_base);
+    }
+
+    pub fn load_state(&mut self, r: &mut crate::savestate::Reader) -> bool {
+        for slot in self.r.iter_mut() {
+            *slot = r.u32();
+        }
+        self.cpsr = r.u32();
+        self.thumb = r.u8() & 1 != 0;
+        self.cycles = r.u64();
+        for slot in self.spsr_bank.iter_mut() {
+            *slot = r.u32();
+        }
+        for slot in self.r14_bank.iter_mut() {
+            *slot = r.u32();
+        }
+        for slot in self.sp_bank.iter_mut() {
+            *slot = r.u32(); // Step 14b
+        }
+        let f = r.u8();
+        self.ime = f & 1 != 0;
+        self.ei_pending = f & 2 != 0;
+        self.halted = f & 4 != 0;
+        self.vector_base = r.u32();
+        r.ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
