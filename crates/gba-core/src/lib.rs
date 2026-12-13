@@ -27,5 +27,6 @@ pub mod mmio;
 pub mod ppu;
 pub mod savestate;
 pub mod swi;
+pub mod disasm;
 pub mod timers;
 pub mod trace;
