@@ -154,9 +154,12 @@ Reproduktion: `gba-cli --rom test_rom.gba --bios gba_bios.bin --frames 600`.
 
 ### 6.3 Suite-Parität: nativ vs. echtes BIOS (aufgeklärt)
 
-Der zuvor angenommene Gap („17 vs. 28 Fälle pro Suite", „544 vs. 665") war ein
-**Artefakt der ROM-Menü-Darstellung**: Das Menü rendert Platzhalter-Werte
-(Titel „231/665", Zeilen „04/28"), die nicht dem finalen `State` entsprechen.
+Der zuvor angenommene Gap („17 vs. 28 Fälle pro Suite", „544 vs. 665") war
+**teilweise** ein Darstellungs-Artefakt: `State`/Summary-Reads sind verlässlich
+(Σn = 544). **Korrektur (siehe §6.5):** Das Menü ist *nicht* pauschal ein
+Artefakt — im nativen Pfad rendert es `108/544` und stimmt mit dem `State`
+überein; nur im `--bios`-Pfad weicht das Menü (`231/665`) vom `State`
+(`110/544`) ab.
 Ein direkter `State`/Summary-Read — das neue Diagnose-Tool
 `crates/gba-core/examples/swisuite.rs` (parst EWRAM `State` @0x02000000 +
 Summary @0x02026800, abgeglichen gegen das ROM-eigene `UIOK`-Summary-Wort) —
@@ -203,3 +206,40 @@ das ~554-KB-`Machine` nicht passt. **Vorbestehend** (reproduziert auch mit
 zurueckgesetztem operand2-Fix — kein Impact dieses Chats). Fix: Body in einen
 64-MB-Stack-Thread gepackt (Pattern wie `cart_persistence`). Suite danach
 **165/165 gruen** (`cargo test --workspace`).
+
+### 6.5 Menü-vs-State-inkonsistenz im `--bios`-Pfad (dieser Chat)
+
+Eine frühere Fassung von §6.3 erklärte das ROM-On-Screen-Menü pauschal als
+„Render-Artefakt" mit „Platzhalter-Werten". **Das ist so nicht korrekt.** Eine
+VRAM-Dump-Untersuchung (desselbe `swisuite --dumpmem`, VRAM @ `0x6000000` =
+Datei-Offset `32768+262144`) zeigt:
+
+| Pfad | Menü-Titel (VRAM) | EWRAM-`State` | konsistent? |
+|------|-------------------|---------------|-------------|
+| nativ | **108/544** | 108/544 | **ja** |
+| `--bios` | **231/665** | 110/544 | **nein** |
+
+- **Nativ** rendert das Menü `108/544` und die Suitenzeilen `06/17` — exakt
+  konsistent mit dem gelesenen `State`/Summary. Das native Menü ist damit
+  **verlässlich**, kein Artefakt.
+- **`--bios`** rendert `231/665`, während derselbe Lauf `State` = `110/544`
+  meldet. Menü und `State` widersprechen sich im BIOS-Pfad.
+
+Weitere Beobachtungen:
+- Das `cases[]`-Array (einzelne Testfall-Records) ist in **beiden** Pfaden fast
+  leer (`pass` = 0 für alle, nur `case[0]` „division" benannt), obwohl
+  `tests[].pass` auf 110 (bzw. Menü 231) summiert.
+- Die im ROM-Binär vorkommenden Suiten-/Fall-Namen passen **nicht** zum
+  verfügbaren emibios-Quellbaum (`switest.zig`, `suite_defs.zig`) — die
+  `test_rom.gba` wurde aus **anderer/älterer** Quellversion gebaut. Menü- und
+  `State`-Logik lassen sich deshalb nicht abschließend gegeneinander prüfen.
+
+**Folge:** Die in §6.3 aufgestellten „3 MATH-Suiten-Unterschiede (108 vs 110)"
+basieren auf den `State`-Reads und sind als solche korrekt — aber das BIOS-Menü
+(`231/665`) ist **intern inkonsistent** zum BIOS-`State` (`110/544`). Der
+wahre BIOS-Pfad-Endwert ist damit **nicht abschließend geklärt**; eine Klärung
+erfordert den passenden ROM-Quellstand oder einen Referenz-GBA-Emulator
+(Zyklus-Parität). Der native Pfad ist in seinem Reporting **selbst-konsistent**.
+
+Reproduktion: `swisuite test_rom.gba --bios emibios_gba_bios.bin --dumpmem x.bin`
+(VRAM @ Datei-Offset `32768+262144` dekodieren) gegen den `State`-Read.
