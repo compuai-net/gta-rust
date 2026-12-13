@@ -45,4 +45,4 @@
 [cpu-thumb] hand_svc_div_thumb     PASS  (detail=03fffffd)
 [cpu-thumb] hand_svc_noop          PASS  (detail=01771234)
 [cpu-thumb] TOTAL 46/46 cases passed, 0 assert failures
-[cpu-thumb] CHECKSUM 6640d95cb7f57ad2
+[cpu-thumb] CHECKSUM bc551859551be87e

@@ -977,13 +977,17 @@ impl Cpu {
             self.r[rd] = val;
             self.set_flags((val >> 31) & 1 != 0, val == 0, carry, self.flag_v());
         }
-        // ---- ADD/SUB reg (00011): 0x1800=ADD, 0x1A00=SUB; Rdn = Rdn (+-) Rm ----
-        else if (hw & 0xFE00) == 0x1800 || (hw & 0xFE00) == 0x1A00 {
-            let sub = (hw & 0x0200) != 0; // bit9 selects SUB
-            let rm = ((hw >> 6) & 7) as usize;
-            let rdn = (hw & 7) as usize;
-            let a = self.r[rdn];
-            let b = self.r[rm];
+        // ---- ADD/SUB reg+imm (00011 op) 0x1800-0x1FFF: 3-operand Rd = Rn (+-) Rm/imm3 ----
+        // [10:9]: 00=ADD reg, 01=SUB reg, 10=ADD imm3, 11=SUB imm3
+        // [8:6]=Rm/imm3, [5:3]=Rn, [2:0]=Rd  (original Thumb/ARMv4T; Unicorn/QEMU-geprueft)
+        else if (hw & 0xF800) == 0x1800 {
+            let sub = (hw & 0x0200) != 0; // bit9: SUB
+            let imm = (hw & 0x0400) != 0; // bit10: Immediate-Form
+            let field = ((hw >> 6) & 7) as usize; // [8:6]: Rm-Nummer oder imm3-Wert
+            let rn = ((hw >> 3) & 7) as usize; // [5:3]
+            let rd = (hw & 7) as usize; // [2:0]
+            let a = self.r[rn];
+            let b = if imm { field as u32 } else { self.r[field] };
             let (res, c, v);
             if !sub {
                 let t = (a as u64) + (b as u64);
@@ -995,7 +999,7 @@ impl Cpu {
                 c = a >= b;
                 v = ovf_sub(a, b, res);
             }
-            self.r[rdn] = res;
+            self.r[rd] = res;
             self.set_flags((res >> 31) & 1 != 0, res == 0, c, v);
         }
         // ---- 0x4000-0x47FF group ----
@@ -1130,9 +1134,13 @@ impl Cpu {
                 next = target;
                 cost = 2;
             } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 != 0 {
-                // BLX (register): link (LR = addr+2, Thumb return) + switch
+                // BLX (register): link (LR = (addr+2)|1, Thumb return) + switch.
+                // Bit0-Konvention (ARMv7/GBATEK): ein in Thumb-State gesetztes LR
+                // traegt bit0=1, damit ein spateres BX lr (oder pop{r1};bx r1
+                // Trampoline) den Thumb-Zustand wiederherstellt. Gefunden via
+                // Crash Bandicoot (ACQP): ohne ihn fiel der Trampoline in ARM.
                 let rm = ((hw >> 3) & 0xF) as usize;
-                self.r[14] = addr.wrapping_add(2);
+                self.r[14] = addr.wrapping_add(2) | 1;
                 let target = self.r[rm] & !1u32;
                 self.thumb = self.r[rm] & 1 != 0;
                 next = target;
@@ -1358,7 +1366,7 @@ impl Cpu {
         //   hw1:        11110 S imm10            S = bit10, imm10 = bits[9:0]
         //   hw2 (BL):   11111 J1 J2 imm11        hw2 (BLX): 11101 J1 J2 imm11
         //   offset = SignExtend22(imm10<<12 | J1<<11 | J2<<10 | imm11<<1)
-        //   target = (hw1addr + 4) + offset;   LR = hw1addr + 4.
+        //   target = (hw1addr + 4) + offset;   LR = (hw1addr + 4) | 1.
         // BL stays in Thumb; BLX switches to ARM.
         else if op11 == 0x1E {
             let hw2 = bus.read16(addr.wrapping_add(2), addr, false) as u32; // trace-bypassed
@@ -1372,7 +1380,11 @@ impl Cpu {
                 raw as i32
             };
             let target = addr.wrapping_add(4).wrapping_add(off as u32);
-            self.r[14] = addr.wrapping_add(4); // LR: next halfword
+            // LR: next halfword | 1 -- Thumb-State-LR traegt immer bit0=1
+            // (ARMv7/GBATEK), damit BX lr nach Thumb zurueckkehrt. Crash
+            // Bandicoot (ACQP)-Regression: plain addr+4 liess den pop{r1};bx r1
+            // Trampoline in ARM-Mode auf Thumb-Code fallen -> PC=0.
+            self.r[14] = addr.wrapping_add(4) | 1;
             if (hw2 & 0xF800) == 0xF800 {
                 next = target; // BL (11111): Thumb
             } else if (hw2 & 0xF800) == 0xE800 {

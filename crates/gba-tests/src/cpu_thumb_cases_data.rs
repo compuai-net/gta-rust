@@ -4672,7 +4672,7 @@ pub static CPU_THUMB_CASES: &[CpuThumbCase] = &[
             TAssert {
                 kind: 0,
                 idx: 14,
-                val: 33554436,
+                val: 33554437,
             },
             TAssert {
                 kind: 0,
@@ -4806,7 +4806,7 @@ pub static CPU_THUMB_CASES: &[CpuThumbCase] = &[
             TAssert {
                 kind: 0,
                 idx: 14,
-                val: 33554436,
+                val: 33554437,
             },
             TAssert {
                 kind: 0,
