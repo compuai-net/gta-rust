@@ -1,5 +1,11 @@
-//! Link the static SDL2 build (same library the C++ release links against).
-//! Override the directory with SDL2_LIB_DIR.
+//! Link the SDL2 library. Override the directory with SDL2_LIB_DIR.
+//!
+//! Windows (MSVC): link the SDL2 import library (SDL2.lib) from
+//! SDL2_LIB_DIR (defaults to <workspace>/vendor/sdl2/SDL2-*/lib/x64).
+//! SDL2.dll must sit next to the built executable (the run script copies it).
+//!
+//! Linux (static libSDL2.a build, same library the C++ release links
+//! against):
 //!
 //! TWO linker-order quirks (both verified the hard way):
 //! 1. The file is `libSDL2.a` (uppercase), so plain `-lsdl2` (which looks
@@ -11,6 +17,18 @@
 //!    re-offer SDL2 + libc inside a --start-group at the very end so ld
 //!    rescans and resolves them.
 fn main() {
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target == "windows" {
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let dir = std::env::var("SDL2_LIB_DIR").unwrap_or_else(|_| {
+            format!(r"{manifest}\..\..\vendor\sdl2\SDL2-2.32.8\lib\x64")
+        });
+        println!("cargo:rustc-link-search=native={dir}");
+        println!("cargo:rustc-link-lib=dylib=SDL2");
+        println!("cargo:rerun-if-env-changed=SDL2_LIB_DIR");
+        return;
+    }
+
     let dir = std::env::var("SDL2_LIB_DIR").unwrap_or_else(|_| "/workspace/sdl2-build".to_string());
     println!("cargo:rustc-link-search=native={dir}");
     println!("cargo:rustc-link-arg=-Wl,--start-group");

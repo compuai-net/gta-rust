@@ -105,7 +105,10 @@ fn rgb555_to_rgb888(v: u32) -> [u8; 3] {
 /// one owned by the main-thread Gui -- intentionally shared, serialised by
 /// its Mutex.
 struct AudioCtx {
-    machine: *const Mutex<Machine>,
+    /// Boxed so the (multi-hundred-KB) Machine lives on the heap: the
+    /// Windows main thread has a 1 MiB stack and Machine::new() on the
+    /// stack overflowed it (PPU framebuffer + bus arrays).
+    machine: *const Mutex<Box<Machine>>,
     cb_count: AtomicU64,
     cb_samples: AtomicU64,
     cb_underruns: AtomicU64,
@@ -137,7 +140,7 @@ unsafe extern "C" fn audio_callback(
 }
 
 struct Gui {
-    machine: Mutex<Machine>,
+    machine: Mutex<Box<Machine>>,
     win: *mut sdl::SDL_Window,
     ren: *mut sdl::SDL_Renderer,
     tex: *mut sdl::SDL_Texture,
@@ -443,6 +446,20 @@ fn usage() {
 }
 
 fn main() {
+    // Machine (PPU framebuffer ~153 KB, bus/ROM arrays) plus its stack
+    // temporaries blow past the 1 MiB Windows main-thread stack, so the
+    // whole GUI runs on a thread with a 16 MiB stack.
+    let child = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .expect("gui: cannot spawn main thread");
+    match child.join() {
+        Ok(()) => {}
+        Err(_) => std::process::exit(3), // thread panicked
+    }
+}
+
+fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut rom_path = String::new();
     let mut frames_target = 0u32;
@@ -527,7 +544,9 @@ fn main() {
     // Boot the machine first (C++: gba_new + gba_load_rom before SDL).
     // The Gui OWNS the machine (like C++ Gui owns Gba*) -- it is never
     // moved after creation, which the audio-callback raw pointer relies on.
-    let machine_mutex = Mutex::new(Machine::new());
+    // Heap-allocate: Machine (PPU fb 153 KB + bus arrays) overflows the
+    // 1 MiB Windows main-thread stack when constructed on the stack.
+    let machine_mutex = Mutex::new(Box::new(Machine::new()));
     {
         let mut m = machine_mutex.lock().unwrap();
         if !m.boot(&rom_path, &gba_core::machine::SavOpts::default()) {
@@ -653,7 +672,7 @@ fn main() {
     let want_device = audio_available && (if audio_force { audio_on } else { !frames_mode });
     // Pointer to the Gui-owned machine mutex, for the audio callback. The
     // Gui is never moved after this point (only mutated through &mut).
-    let machine_ptr: *const Mutex<Machine> = &gui.machine;
+    let machine_ptr: *const Mutex<Box<Machine>> = &gui.machine;
     let mut audio_ctx: Option<Box<AudioCtx>> = None;
     if want_device {
         // Box::leak transfers ownership ONCE (the old `Box::new` +

@@ -327,7 +327,9 @@ impl Cpu {
         };
         self.r[0] = q as u32;
         self.r[1] = rem as u32;
-        self.r[3] = if q < 0 { (-q as i64) as u32 } else { q as u32 };
+        // |q|: unsigned_abs() avoids the debug-build negation overflow on
+        // q == i32::MIN (the MIN / -1 wrap case); value is identical.
+        self.r[3] = if q < 0 { q.unsigned_abs() } else { q as u32 };
     }
 
     // ---------------- instruction boundary ---------------------------------
