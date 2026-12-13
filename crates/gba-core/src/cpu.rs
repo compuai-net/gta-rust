@@ -1203,7 +1203,8 @@ impl Cpu {
                 // (no flag writes; C++/Rust parity, flag behaviour unverified).
                 let rm = ((hw >> 3) & 0xF) as usize;
                 let rd = (hw & 7) as usize + ((((hw >> 7) & 1) << 3) as usize);
-                self.r[rd] = self.r[rd].wrapping_add(self.r[rm]);
+                let b = if rm == 15 { pc_base } else { self.r[rm] };
+                self.r[rd] = self.r[rd].wrapping_add(b);
             } else if (hw >> 8) == 0x45 {
                 // CMP (register) -- capstone-verified: Rm = bits[6:3] (0-15),
                 // Rn = (bit7 ? 8+bits[2:0] : bits[2:0]). Flags only, NO
@@ -1213,8 +1214,8 @@ impl Cpu {
                 // handed off and the display stayed white.
                 let rm = ((hw >> 3) & 0xF) as usize;
                 let rn = (hw & 7) as usize + ((((hw >> 7) & 1) << 3) as usize);
-                let a = self.r[rn];
-                let b = self.r[rm];
+                let a = if rn == 15 { pc_base } else { self.r[rn] };
+                let b = if rm == 15 { pc_base } else { self.r[rm] };
                 let res = a.wrapping_sub(b);
                 let c = a >= b;
                 let v = ovf_sub(a, b, res);
@@ -1249,11 +1250,23 @@ impl Cpu {
                     // isa-thumb.c MOV3 -> ThumbWritePC masks r0&~1 with no
                     // mode change. Epilogues stay correct: LR=(addr+4)|1 is
                     // odd, target=(addr+4), already Thumb.
-                    let v = self.r[rm];
+                    let v = if rm == 15 { pc_base } else { self.r[rm] };
                     next = v & !1u32;
                     cost = 2; // branch, same cost class as BX
                 } else {
-                    self.r[rd] = self.r[rm];
+                    // PC as a SOURCE register reads as addr+4 in Thumb
+                    // state (r[15] carries the ARM-convention fetch+8).
+                    // Crash Bandicoot (ACQP) builds its interworking
+                    // return trampoline as `mov r2, pc; adds r2, #5;
+                    // mov lr, r2; bx r1` -- without this the trampoline
+                    // address is 4 bytes off, the IWRAM callee's
+                    // `bx lr` lands past the wrapper's
+                    // `add sp, #0x2c` epilogue, `pop {r0}` reads the
+                    // parameter block instead of the saved LR, and the
+                    // tail `bx r0` jumps into int16 data -> runaway ->
+                    // halt right after the first intro screen.
+                    let v = if rm == 15 { pc_base } else { self.r[rm] };
+                    self.r[rd] = v;
                 }
             } else if (hw >> 8) == 0x47 && (hw >> 7) & 1 == 0 {
                 // BX: switch instruction set; target = Rm & ~1, T = Rm bit0.
@@ -2178,5 +2191,94 @@ mod tests {
         cpu.step_thumb(&mut bus);
         assert_eq!(cpu.r[7], 0x0300_82FC);
     }
+
+    #[test]
+    fn thumb_data_proc_pc_source_addr_plus_4() {
+        // ARMv4T: in Thumb state a data-processing instruction that reads PC
+        // (r15) as a SOURCE register sees addr+4 -- the emulator's r[15]
+        // carries the ARM-convention fetch+8, so pc_base = r[15]-4 is the
+        // real Thumb PC. BX/BLX (0x47xx) already converted; MOV (register)
+        // (0x46xx), ADD (register) (0x44xx) and CMP (register) (0x45xx) now
+        // convert too.
+        //
+        // Found via Crash Bandicoot (ACQP): the cart wrapper @0x0803a278
+        // builds its interworking return trampoline as
+        //   mov r2, pc; adds r2, #5; mov lr, r2; bx r1
+        // and the IWRAM blend routine returns via `bx lr`. Without the
+        // conversion the trampoline address is 4 bytes too high, the return
+        // skips the wrapper's `add sp, #0x2c` epilogue, `pop {r0}` reads the
+        // stack parameter block (0x2c0, 0x030018b4) instead of the saved
+        // registers, and the tail `bx r0` jumps into int16 blend data ->
+        // runaway -> halt right after the first intro screen.
+
+        // Golden 1 -- the exact Crash word: `mov r2, pc` (0x467a) at
+        // 0x0803a2b0 must yield r2 = 0x0803a2b4 (addr+4), NOT 0x0803a2b8.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0803_a2b0, 0x467a); // mov r2, pc
+        thumb_pc(&mut cpu, 0x0803_a2b0); // r[15] = addr + 8 (model)
+        cpu.thumb = true;
+        cpu.step_thumb(&mut bus);
+        assert_eq!(cpu.r[2], 0x0803_a2b4, "mov r2, pc reads addr+4, not addr+8");
+
+        // Golden 2 -- the full Crash trampoline chain (integration):
+        // ldr r1,[pc,#8] -> stub; mov r2,pc; adds r2,#5; mov lr,r2; bx r1;
+        // stub: bx lr. The trampoline (mov-addr+4+5) & ~1 = 0x0800100A makes
+        // the stub's `bx lr` land on 0x0800100A (Thumb), NOT 0x0800100E
+        // (pre-fix: mov r2,pc read addr+8 -> 0x0800100F & ~1 = 0x0800100E).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_1000, 0x4902); // ldr r1, [pc, #8] -> 0x0800100C
+        bus.put16(0x0800_100C, 0x3001); // literal lo: stub 0x08003001 (odd)
+        bus.put16(0x0800_100E, 0x0800); // literal hi
+        bus.put16(0x0800_1002, 0x467a); // mov r2, pc
+        bus.put16(0x0800_1004, 0x3205); // adds r2, #5
+        bus.put16(0x0800_1006, 0x4696); // mov lr, r2
+        bus.put16(0x0800_1008, 0x4708); // bx r1
+        bus.put16(0x0800_3000, 0x4770); // stub: bx lr
+        thumb_pc(&mut cpu, 0x0800_1000);
+        cpu.thumb = true;
+        for _ in 0..6 {
+            cpu.step_thumb(&mut bus);
+        }
+        assert!(cpu.thumb, "trampoline return stays Thumb");
+        assert_eq!(cpu.r[15], 0x0800_100A + 8, "bx lr lands on trampoline addr+4");
+
+        // Golden 3 -- ADD (register) with PC source: `add r3, r3, pc`
+        // (0x447b) at 0x08002000, r3 = 0x100 -> 0x100 + 0x08002004.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_2000, 0x447b); // add r3, r3, pc
+        thumb_pc(&mut cpu, 0x0800_2000);
+        cpu.thumb = true;
+        cpu.r[3] = 0x100;
+        cpu.step_thumb(&mut bus);
+        assert_eq!(cpu.r[3], 0x100 + 0x0800_2004);
+
+        // Golden 4 -- CMP (register) with PC source: `cmp r5, pc` (0x457d)
+        // at 0x08002002 with r5 = 0x08002006 (== addr+4) -> Z=1, C=1.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_2002, 0x457d); // cmp r5, pc
+        thumb_pc(&mut cpu, 0x0800_2002);
+        cpu.thumb = true;
+        cpu.r[5] = 0x0800_2006;
+        cpu.cpsr = 0;
+        cpu.step_thumb(&mut bus);
+        assert_eq!(cpu.cpsr, 0x6000_0000, "Z=1 C=1 (res == 0, a >= b)");
+
+        // Golden 5 -- `mov pc, pc` (0x46ff) at 0x08004000 branches to
+        // addr+4 = 0x08004004 (masked & ~1), staying Thumb.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0800_4000, 0x46ff); // mov pc, pc
+        thumb_pc(&mut cpu, 0x0800_4000);
+        cpu.thumb = true;
+        let cost = cpu.step_thumb(&mut bus);
+        assert_eq!(cost, 2);
+        assert!(cpu.thumb);
+        assert_eq!(cpu.r[15], 0x0800_4004 + 8);
+    }
+
 }
 
