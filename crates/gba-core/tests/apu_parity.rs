@@ -15,7 +15,6 @@ const FIFO_B: u32 = 0x4000_00A4;
 
 // SOUNDCNT_H bits used by these tests.
 const H_A_VOL100: u16 = 0x0004; // bit 2
-const H_B_VOL100: u16 = 0x0008; // bit 3
 const H_A_EN_R: u16 = 0x0100; // bit 8
 const H_A_EN_L: u16 = 0x0200; // bit 9
 const H_A_TM1: u16 = 0x0400; // bit 10
@@ -334,7 +333,7 @@ fn psg_ch1_tone_duty() {
         "CH1 128 Hz 50% duty: ~50% high (got {highs}/3750)"
     );
     assert!(
-        edges >= 8 && edges <= 12,
+        (8..=12).contains(&edges),
         "CH1 128 Hz: ~10 rising edges (got {edges})"
     );
 }
@@ -383,7 +382,7 @@ fn psg_ch2_tone() {
         "CH2 85 Hz: ~50% high"
     );
     assert!(
-        edges >= 8 && edges <= 12,
+        (8..=12).contains(&edges),
         "CH2: ~10 rising edges in 5625 ticks"
     );
 }
@@ -524,7 +523,7 @@ fn psg_ch3_wave() {
         "CH3 F0 wave: ~50% high (512 Hz square), got {highs}/4690"
     );
     assert!(
-        edges >= 40 && edges <= 60,
+        (40..=60).contains(&edges),
         "CH3 F0 wave: ~50 rising edges (got {edges})"
     );
     // Mute (NR32 volume bits = 0) silences the channel.

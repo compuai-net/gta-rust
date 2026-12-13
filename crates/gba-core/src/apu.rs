@@ -151,7 +151,7 @@ impl PsgTone {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PsgCh3 {
     enabled: bool,   // NR30 bit 7
     bank: u8,        // NR30 bit 6: playing bank select
@@ -173,31 +173,6 @@ struct PsgCh3 {
     wave_ram: [[u8; 16]; 2],
 }
 
-impl Default for PsgCh3 {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bank: 0,
-            two_banks: false,
-            length: 0,
-            vol_sel: 0,
-            force_vol: false,
-            rate: 0,
-            started: false,
-            off: false,
-            len: PsgLen::default(),
-            length_acc: 0,
-            digit_acc: 0,
-            digit_inc: 0,
-            sh_lo: 0,
-            sh_hi: 0,
-            cur_bank: 0,
-            digits_played: 0,
-            wave_ram: [[0; 16]; 2],
-        }
-    }
-}
-
 impl PsgCh3 {
     fn restart(&mut self) {
         self.len.acc = 0;
@@ -215,9 +190,9 @@ impl PsgCh3 {
         let ram = &self.wave_ram[(b & 1) as usize];
         let mut lo: u64 = 0;
         let mut hi: u64 = 0;
-        for i in 0..16usize {
-            let d_hi = (ram[i] >> 4) as u64;
-            let d_lo = (ram[i] & 0xF) as u64;
+        for (i, &byte) in ram.iter().enumerate() {
+            let d_hi = (byte >> 4) as u64;
+            let d_lo = (byte & 0xF) as u64;
             if i < 8 {
                 lo |= d_hi << (8 * i);
                 lo |= d_lo << (8 * i + 4);
@@ -376,7 +351,7 @@ impl Apu {
     /// MMIO write. Bus routes 0x4000060-0x40000AF here, incl. the CH3 wave
     /// RAM window 0x90-0x9F.
     pub fn on_write(&mut self, a: u32, val: u32, size: u8) {
-        if a < K_SND_BASE || a >= K_SND_END {
+        if !(K_SND_BASE..K_SND_END).contains(&a) {
             return;
         }
         if a == FIFO_A {
@@ -388,7 +363,7 @@ impl Apu {
             return;
         }
         // CH3 wave RAM: MMIO addresses the bank that is NOT playing.
-        if a >= WAVE_RAM && a < WAVE_RAM + 16 {
+        if (WAVE_RAM..WAVE_RAM + 16).contains(&a) {
             let off = (a - WAVE_RAM) as usize;
             let bank_idx = ((self.ch3.bank ^ 1) & 1) as usize;
             let lanes = lane_count(size);
@@ -508,14 +483,14 @@ impl Apu {
 
     /// MMIO read. Returns the raw register value (Bus applies size masking).
     pub fn on_read(&self, a: u32, size: u8) -> u32 {
-        if a < K_SND_BASE || a >= K_SND_END {
+        if !(K_SND_BASE..K_SND_END).contains(&a) {
             return 0;
         }
         if a == FIFO_A || a == FIFO_B {
             return 0; // FIFOs are write-only
         }
         // CH3 wave RAM: reads address the non-playing bank too.
-        if a >= WAVE_RAM && a < WAVE_RAM + 16 {
+        if (WAVE_RAM..WAVE_RAM + 16).contains(&a) {
             let off = (a - WAVE_RAM) as usize;
             let bank = &self.ch3.wave_ram[((self.ch3.bank ^ 1) & 1) as usize];
             if size >= 2 {
@@ -724,11 +699,7 @@ impl Apu {
                     let f = self.ch1.freq as u32;
                     let delta = f >> self.ch1.sweep_shift;
                     let nf = if self.ch1.sweep_dir != 0 {
-                        if f > delta {
-                            f - delta
-                        } else {
-                            0
-                        }
+                        f.saturating_sub(delta)
                     } else {
                         (f + delta).min(2047)
                     };
