@@ -504,19 +504,31 @@ fn test_save_file(ck: &mut Checks) {
 
 #[test]
 fn cart_save_media_parity() {
-    let mut ck = Checks::new();
-    test_sram(&mut ck);
-    test_bus_sram(&mut ck);
-    test_flash(&mut ck);
-    test_flash_bank(&mut ck);
-    test_eeprom(&mut ck);
-    test_eeprom_bus_dma3(&mut ck);
-    test_save_file(&mut ck);
-    eprintln!(
-        "cart_save_tests (rust): {} checks, {} failures",
-        ck.n, ck.fails
-    );
-    // The C++ reference (build/gba_cart_tests) reports exactly 96 checks.
-    assert_eq!(ck.n, 96, "check count must match the C++ reference");
-    assert_eq!(ck.fails, 0, "all cart-media checks must pass");
+    // Each media sub-test builds a full `Machine` (~554 KB) on the stack; the
+    // default test-thread stack overflows on it. Run the whole body on a 64 MB
+    // thread -- the same pattern cart_persistence uses.
+    let run_all = || {
+        let mut ck = Checks::new();
+        test_sram(&mut ck);
+        test_bus_sram(&mut ck);
+        test_flash(&mut ck);
+        test_flash_bank(&mut ck);
+        test_eeprom(&mut ck);
+        test_eeprom_bus_dma3(&mut ck);
+        test_save_file(&mut ck);
+        eprintln!(
+            "cart_save_tests (rust): {} checks, {} failures",
+            ck.n, ck.fails
+        );
+        // The C++ reference (build/gba_cart_tests) reports exactly 96 checks.
+        assert_eq!(ck.n, 96, "check count must match the C++ reference");
+        assert_eq!(ck.fails, 0, "all cart-media checks must pass");
+    };
+    let h = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_all)
+        .expect("spawn big-stack thread");
+    if let Err(p) = h.join() {
+        std::panic::resume_unwind(p);
+    }
 }
