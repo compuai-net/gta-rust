@@ -34,6 +34,9 @@ impl Cpu {
             0x0B => self.svc_cpu_set(bus),
             0x0C => self.svc_cpu_fast_set(bus),
             0x0D => self.svc_get_bios_checksum(),
+            0x16 => self.svc_diff8_wram(bus),
+            0x17 => self.svc_diff8_vram(bus),
+            0x18 => self.svc_diff16(bus),
             _ => {} // unimplemented SWI: no-op
         }
     }
@@ -169,4 +172,104 @@ impl Cpu {
             self.r[3] = bus.read32(dst.wrapping_add(bytes).wrapping_sub(32).wrapping_add(4), self.r[15], false);
         }
     }
+
+    // ------------------------------------------------------------------
+    // SWI 0x16 / 0x17 / 0x18 -- Diff unfilters (prefix-difference inverse)
+    // ------------------------------------------------------------------
+    /// Source layout (all three): a 32-bit header word at `src` whose bits
+    /// 8-31 hold the data size in bytes (bits 0-7 are a format tag), then the
+    /// diff stream at src+4. Mirrors emibios `diff.s` + the Zig
+    /// `DiffUnFilter` vectors (codec.diff8 / codec.diff16).
+
+    /// SWI 0x16 Diff8bitUnfilterWrite8bit (WRAM): byte diffs, byte writes.
+    /// out[i] = (out[i-1] + diff[i]) & 0xff, prev = 0 (wrapping, not clamp).
+    /// Single source-region guard (src): BIOS-region source -> header read but
+    /// nothing written (r0 = src+4, r1 unchanged, r3 = 0x170).
+    pub fn svc_diff8_wram<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
+        if src & SRC_REGION_MASK == 0 {
+            self.r[0] = src.wrapping_add(4);
+            self.r[3] = 0x170;
+            return;
+        }
+        let mut prev: u8 = 0;
+        for i in 0..size {
+            let d = bus.read8(src.wrapping_add(4).wrapping_add(i), self.r[15], false);
+            prev = prev.wrapping_add(d);
+            bus.write8(dst.wrapping_add(i), prev, self.r[15]);
+        }
+        self.r[0] = src.wrapping_add(4).wrapping_add(size);
+        self.r[1] = dst.wrapping_add(size);
+        self.r[3] = 0x170;
+    }
+
+    /// SWI 0x17 Diff8bitUnfilterWrite16bit (VRAM): byte diffs, halfword writes.
+    /// Same 8-bit running sum as 0x16, but output is packed into halfwords
+    /// (out[2j] | out[2j+1]<<8); floor(size/2) halfwords are written and an
+    /// odd trailing byte is read (prev advances) but not written. Dual
+    /// source-region guard (src and src+size): out-of-region -> skip
+    /// (r0 = src+4, r1 unchanged, r3 = 0x170).
+    pub fn svc_diff8_vram<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
+        let end = src.wrapping_add(4).wrapping_add(size);
+        if (src & SRC_REGION_MASK) == 0 || (end & SRC_REGION_MASK) == 0 {
+            self.r[0] = src.wrapping_add(4);
+            self.r[3] = 0x170;
+            return;
+        }
+        let mut prev: u8 = 0;
+        let mut lo: u8 = 0;
+        let mut j = 0u32;
+        for i in 0..size {
+            let d = bus.read8(src.wrapping_add(4).wrapping_add(i), self.r[15], false);
+            prev = prev.wrapping_add(d);
+            if i & 1 == 0 {
+                lo = prev;
+            } else {
+                let hw = (lo as u32) | ((prev as u32) << 8);
+                bus.write16(dst.wrapping_add(j.wrapping_mul(2)), hw as u16, self.r[15]);
+                j = j.wrapping_add(1);
+            }
+        }
+        self.r[0] = end;
+        self.r[1] = dst.wrapping_add(j.wrapping_mul(2));
+        self.r[3] = 0x170;
+    }
+
+    /// SWI 0x18 Diff16bitUnfilter: 16-bit diffs, halfword writes.
+    /// out[i] = (out[i-1] + diff_hw[i]) & 0xffff, prev = 0. nhw = (size+1)>>1
+    /// halfwords (rounds up, so an odd size reads/writes one byte past). Dual
+    /// source-region guard -> skip (r0 = src+4, r3 = 0xba4). r3 = the last
+    /// diff halfword the loop read for nhw >= 2, else the 0xba4 dispatch
+    /// residue. r2 preserved.
+    pub fn svc_diff16<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let size = (bus.read32(src, self.r[15], false) >> 8) & 0x00FF_FFFF;
+        let end = src.wrapping_add(4).wrapping_add(size);
+        if (src & SRC_REGION_MASK) == 0 || (end & SRC_REGION_MASK) == 0 {
+            self.r[0] = src.wrapping_add(4);
+            self.r[3] = 0xBA4;
+            return;
+        }
+        let nhw = (size.wrapping_add(1)) >> 1;
+        let mut prev: u16 = 0;
+        let mut r3_val: u32 = 0xBA4;
+        for i in 0..nhw {
+            let d = bus.read16(src.wrapping_add(4).wrapping_add(i.wrapping_mul(2)), self.r[15], false);
+            prev = prev.wrapping_add(d);
+            bus.write16(dst.wrapping_add(i.wrapping_mul(2)), prev, self.r[15]);
+            if i >= 1 {
+                r3_val = d as u32;
+            }
+        }
+        self.r[0] = src.wrapping_add(4).wrapping_add(nhw.wrapping_mul(2));
+        self.r[1] = dst.wrapping_add(nhw.wrapping_mul(2));
+        self.r[3] = r3_val;
+    }
 }
+
