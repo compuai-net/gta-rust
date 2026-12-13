@@ -237,6 +237,11 @@ pub struct Bus {
     /// (emibios / a user-supplied gba_bios.bin). NOT part of savestates.
     bios: [u8; 0x4000],
     bios_loaded: bool,
+    /// Diagnostic scratch for 0x0D000000..0x0D00FFFF (gated, default off).
+    /// zeldadiag probe: tests whether the Minish-Cap boot loop (polls bit0 of
+    /// [0x0D000000]) is satisfiable if that region were RAM-like.
+    diag0d: Vec<u8>,
+    pub diag0d_on: bool,
 }
 
 impl Default for Bus {
@@ -267,6 +272,29 @@ impl Bus {
             keys: 0,
             bios: [0u8; 0x4000],
             bios_loaded: false,
+            diag0d: Vec::new(),
+            diag0d_on: false,
+        }
+    }
+
+    /// Enable the 0x0D000000 diagnostic scratch region (size bytes, zeroed).
+    pub fn enable_diag0d(&mut self, size: usize) {
+        self.diag0d = vec![0u8; size];
+        self.diag0d_on = true;
+    }
+
+    /// Index into the diagnostic scratch for address `a`, or None when the
+    /// region is disabled / out of range.
+    fn diag0d_idx(&self, a: u32) -> Option<usize> {
+        if self.diag0d_on && (0x0D00_0000..0x0D01_0000).contains(&a) {
+            let i = (a - 0x0D00_0000) as usize;
+            if i < self.diag0d.len() {
+                Some(i)
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 
@@ -915,6 +943,13 @@ impl Bus {
         // C++ runs `dma_.drain(a)` first; pending DMA whose destination
         // covers this address runs before the access (Step 06).
         self.dma_drain(a);
+        if let Some(i) = self.diag0d_idx(a) {
+            let v = le_word(&self.diag0d, i);
+            if trace {
+                self.trace_emit(a, v, 4, pc, false);
+            }
+            return v;
+        }
         let v = if is_bios(a) {
             self.bios_read_word(a)
         } else if is_ewram(a) {
@@ -951,6 +986,13 @@ impl Bus {
 
     pub fn read16(&mut self, a: u32, pc: u32, trace: bool) -> u16 {
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
+        if let Some(i) = self.diag0d_idx(a) {
+            let v = le_word(&self.diag0d, i) as u16;
+            if trace {
+                self.trace_emit(a, u32::from(v), 2, pc, false);
+            }
+            return v;
+        }
         let v: u16 = if is_bios(a) {
             let w = self.bios_read_word(a);
             if a & 2 != 0 {
@@ -989,6 +1031,13 @@ impl Bus {
 
     pub fn read8(&mut self, a: u32, pc: u32, trace: bool) -> u8 {
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
+        if let Some(i) = self.diag0d_idx(a) {
+            let v = self.diag0d[i];
+            if trace {
+                self.trace_emit(a, u32::from(v), 1, pc, false);
+            }
+            return v;
+        }
         let v: u8 = if is_bios(a) {
             (self.bios_read_word(a) >> ((a & 3) * 8)) as u8
         } else if is_ewram(a) {
@@ -1022,6 +1071,11 @@ impl Bus {
 
     pub fn write32(&mut self, a: u32, v: u32, pc: u32) {
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
+        if let Some(i) = self.diag0d_idx(a) {
+            put_word(&mut self.diag0d, i, v);
+            self.trace_emit(a, v, 4, pc, true);
+            return;
+        }
         if is_bios(a) {
             // BIOS is read-only (shim); writes ignored.
         } else if is_ewram(a) {
@@ -1053,6 +1107,11 @@ impl Bus {
 
     pub fn write16(&mut self, a: u32, v: u16, pc: u32) {
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
+        if let Some(i) = self.diag0d_idx(a) {
+            put_half(&mut self.diag0d, i, v);
+            self.trace_emit(a, u32::from(v), 2, pc, true);
+            return;
+        }
         if is_bios(a) {
             // BIOS is read-only (shim); writes ignored.
         } else if is_ewram(a) {
@@ -1082,6 +1141,11 @@ impl Bus {
 
     pub fn write8(&mut self, a: u32, v: u8, pc: u32) {
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
+        if let Some(i) = self.diag0d_idx(a) {
+            self.diag0d[i] = v;
+            self.trace_emit(a, u32::from(v), 1, pc, true);
+            return;
+        }
         if is_bios(a) {
             // BIOS is read-only (shim); writes ignored.
         } else if is_ewram(a) {

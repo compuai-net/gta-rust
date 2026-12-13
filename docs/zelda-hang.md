@@ -31,6 +31,32 @@ Heiße Schleife THUMB @ `0x080b1768–0x080b17fe` (~92 % der Schritte):
 - Der Loop akkumuliert `|Δ VCOUNT|` und wartet auf **bit 0 von `0x0D000000`**.
 - `0x0D000000` ist **keine echte GBA-Region** (GBATEK: Cart antwortet nur auf `0x08000000` + Mirrors und `0x0E000000` Save). Unser Bus (identisch zur C++-Referenz) liefert dort Open-Bus `0` → bit 0 bleibt 0 → Schleife nie verlassen → DISPCNT bleibt 0 →uniformer Screen.
 
+## Befund 3 — Decisives Experiment (`zeldadiag`): Gate ist Symptom, nicht Wurzel
+Um „Emulator-Lücke vs. Dump-Artefakt" eindeutig zu trennen, wurde ein **gated**
+Diagnose-Scratch (`Bus::enable_diag0d`, default **off** → Suite 172/172 unverändert)
+eingebaut: `0x0D000000..0x0D00FFFF` verhält sich wie RAM (CPU **und** DMA über
+`read*/write*`, da `dma_run_channel` dieselben Bus-Methoden nutzt).
+
+| Lauf | `[0x0D000000]` | DISPCNT | final pc | Boot? |
+|---|---|---|---|---|
+| **Baseline** (Open-Bus) | `0x0000` (bit0=0) | `0x0000` LCD OFF | `0x080b17b4` (Boot-Loop) | nein — Endlosschleife |
+| **`--diag0d`** (0x0D = RAM) | `0x0001` (bit0=1, DMA-Roundtrip) | `0x0000` LCD OFF | `0x1496b230` (Unmap-Wildlauf) | nein — Wildlauf |
+
+*Reproduktion:* `zeldadiag <rom> --steps 2000000 [--diag0d]` (Debug-Build). Der Wildlauf-PC ist schrittzahlabhängig — bei 400k noch `0x080b1624` (Cart-Region), bei 2M `0x1496b230` (Unmap). Das `zeldadiag`-VERDICT ist **gate-basiert** (`[0x0D000000]` bit0), nicht DISPCNT-basiert, weil das Spiel selbst im erfüllten-Gate-Fall den LCD-Schalter nie erreicht.
+
+**Lesart:**
+- Mit erfüllenem Gate verlässt das Spiel die Boot-Schleife → das `0x0D000000`-Poll
+  ist **der** Blocker des *endlosen Loop*.
+- Aber statt zu booten läuft das Spiel sofort in einen **unmapped Wild-PC**
+  (`0x1496b230`). Die nachfolgenden Boot-Stufen fehlfunktionieren auf Basis der
+  **korrupten Dump-Daten** — unabhängig vom Emulator-Verhalten bei `0x0D000000`.
+- VCOUNT **läuft** (228 distinta Werte) → kein eingefrorener Scanline; der Caller
+  ruft `FUNC_WAIT` (0x080b16ac) endlos auf, weil das Gate nie erfüllbar ist.
+
+**Fazit Experiment:** Das `0x0D000000`-Gate zu „reparieren" bootet diesen Dump **nicht**.
+Es ändert nur den Fehlschlag von *Endlosschleife* zu *Wildlauf*. Die Wurzel ist die
+**Dump-Intität** (siehe unten). Einziger echter Emulator-Fix bleibt der ADR-Fix (Befund 1).
+
 ## Dump-Intität: **BAD**
 | Check | Wert |
 |---|---|
@@ -39,10 +65,11 @@ Heiße Schleife THUMB @ `0x080b1768–0x080b17fe` (~92 % der Schritte):
 | Letzte 4 KiB | **100 % 0xFF** (echte Dumps enden mit Daten) |
 | Größe | 16 MiB |
 
-**Fazit:** Die Endlosschleife ist ein **Dump-Artefakt** — der korrupte Dump treibt den Spiel-Code (liest exakt am Rand seiner Datenregion, vgl. docs/swi-gap-report.md §7) in einen Pfad, der auf einer unmapped Adresse pollt. Der ADR-Fix (Befund 1) ist ein echter, spec-konformer Emulator-Fix und bleibt gültig. **Ein sauberer Clean-Dump-Retest steht aus.**
+**Fazit:** Die Endlosschleife ist ein **Dump-Artefakt** — der korrupte Dump treibt den Spiel-Code (liest exakt am Rand seiner Datenregion, vgl. docs/swi-gap-report.md §7) in einen Pfad, der auf einer unmapped Adresse pollt. Der ADR-Fix (Befund 1) ist ein echter, spec-konformer Emulator-Fix und bleibt gültig. **Ein sauberer Clean-Dump-Retest steht aus.** Das Befund-3-Experiment (`zeldadiag`) bestätigt: selbst mit erfüllbarem `0x0D000000`-Gate bootet der korrupte Dump nicht (Wildlauf statt Boot) — die Wurzel ist die Dump-Intität, nicht der Emulator.
 
 ## Werkzeuge (diese Session)
 - `crates/gba-core/examples/stepdbg.rs` — CPU-Step-Debugger (Region-Histogramm, Hotspots, PPU-Status)
 - `crates/gba-core/examples/zeldahunt.rs` — PC-Wildlauf-Jagd (fing Befund 1)
 - `crates/gba-core/examples/zeldatimeline.rs` — Zyklus-Zeitleiste der Boot-Phasen
 - `crates/gba-core/examples/dasmcli.rs` + `src/disasm.rs` — ARMv4T/THUMB-Disassembler
+- `crates/gba-core/examples/zeldadiag.rs` + `Bus::enable_diag0d` — Befund-3-Experiment (0x0D000000 als RAM; gated, default off)
