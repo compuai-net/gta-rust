@@ -41,6 +41,7 @@ impl Cpu {
             0x15 => self.svc_rl_uncomp_vram(bus),
             0x11 => self.svc_lz77_uncomp_wram(bus),
             0x12 => self.svc_lz77_uncomp_vram(bus),
+            0x10 => self.svc_bit_unpack(bus),
             _ => {} // unimplemented SWI: no-op
         }
     }
@@ -477,6 +478,67 @@ impl Cpu {
         self.r[0] = src.wrapping_add(4).wrapping_add(consumed);
         self.r[1] = dst.wrapping_add(pairs as u32 * 2);
         self.r[3] = 0x170;
+    }
+
+
+    // ------------------------------------------------------------------
+    // SWI 0x10 -- BitUnpack
+    // ------------------------------------------------------------------
+    /// SWI 0x10 BitUnpack: expand packed bit units into wider units with an
+    /// additive offset. r0 = source (packed data), r1 = destination (32-bit
+    /// aligned), r2 = pointer to an 8-byte BitUnpackInfo { u16 src_len; u8
+    /// src_width; u8 dest_width; u32 data_offset }. Source units are read
+    /// LSB-first (src_width bits each); a nonzero unit outputs (unit + offset),
+    /// a zero unit outputs offset when data_offset bit31 is set, else a packed
+    /// zero. Output units (dest_width bits) are packed LSB-first into 32-bit
+    /// words; only whole words are stored (a trailing partial word is dropped).
+    /// Over-wide units spill into the next packed unit (deliberately not
+    /// masked, matching the codec). Returns r0 = src + src_len, r1 = dst +
+    /// stored bytes, r2 preserved. src_len 0 / BIOS-region source -> nothing
+    /// written, r0 = src.
+    pub fn svc_bit_unpack<B: MemBus>(&mut self, bus: &mut B) {
+        let src = self.r[0];
+        let dst = self.r[1];
+        let info = self.r[2];
+        let src_len = bus.read16(info, self.r[15], false) as u32;
+        if src_len == 0
+            || (src & SRC_REGION_MASK) == 0
+            || ((src.wrapping_add(src_len)) & SRC_REGION_MASK) == 0
+        {
+            return; // guard: r0 = src, r1 = dst, r2 preserved
+        }
+        let sw = bus.read8(info.wrapping_add(2), self.r[15], false);
+        let dw = bus.read8(info.wrapping_add(3), self.r[15], false);
+        let data_offset = bus.read32(info.wrapping_add(4), self.r[15], false);
+        let offset = data_offset & 0x7FFF_FFFF;
+        let zero = (data_offset >> 31) & 1;
+        let sw32 = sw as u32;
+        let dw32 = dw as u32;
+        let smask = (1u32).wrapping_shl(sw32) - 1;
+        let src_end = src.wrapping_add(src_len);
+        let units = if sw32 == 0 { 0 } else { 8 / sw32 };
+        let mut word: u32 = 0;
+        let mut bp: u32 = 0;
+        let mut sp = src;
+        let mut dp = dst;
+        while sp < src_end {
+            let byte = bus.read8(sp, self.r[15], false) as u32;
+            sp = sp.wrapping_add(1);
+            for k in 0..units {
+                let v = (byte >> (k * sw32)) & smask;
+                let o = if v != 0 || zero != 0 { v.wrapping_add(offset) } else { 0 };
+                word |= o << bp;
+                bp += dw32;
+                if bp == 32 {
+                    bus.write32(dp, word, self.r[15]);
+                    dp = dp.wrapping_add(4);
+                    word = 0;
+                    bp = 0;
+                }
+            }
+        }
+        self.r[0] = src_end;
+        self.r[1] = dp;
     }
 
 }
