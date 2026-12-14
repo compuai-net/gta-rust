@@ -53,6 +53,7 @@
 //!   dereferences a null/empty buffer (UB).
 
 use crate::apu::Apu;
+use crate::texwatch::{DmaEvent, Event, Region, TexWatch, fnv1a64};
 use crate::cart_save::CartSave;
 use crate::dma::{Dma, DMA_BASE, DMA_SPAN};
 use crate::mmio::Mmio;
@@ -246,6 +247,8 @@ pub struct Bus {
     /// [0x0D000000]) is satisfiable if that region were RAM-like.
     diag0d: Vec<u8>,
     pub diag0d_on: bool,
+    /// texwatch: Texture-Load Debug-Rig (gated, default None = off).
+    pub texwatch: Option<TexWatch>,
 }
 
 impl Default for Bus {
@@ -279,7 +282,105 @@ impl Bus {
             bios_loaded: false,
             diag0d: Vec::new(),
             diag0d_on: false,
+            texwatch: None,
         }
+    }
+
+    /// texwatch: enable the texture-load debug rig (gated; default off =
+    /// zero-cost `is_some()` checks on the write paths).
+    pub fn texwatch_enable(&mut self) {
+        self.texwatch = Some(TexWatch::new());
+    }
+
+    /// texwatch: drain all events recorded since the last call.
+    pub fn texwatch_take(&mut self) -> Vec<Event> {
+        match self.texwatch.as_mut() {
+            Some(tw) => tw.take(),
+            None => Vec::new(),
+        }
+    }
+
+    /// texwatch: events dropped because of the capacity cap.
+    pub fn texwatch_dropped(&self) -> u64 {
+        self.texwatch.as_ref().map(|t| t.dropped).unwrap_or(0)
+    }
+
+    /// texwatch: hash the destination range of a DMA transfer (VRAM /
+    /// PALETTE / OAM only; 0 = range not in a watched region). Capped at
+    /// 0x6000 bytes per region view.
+    fn tw_hash_dst(&self, lo: u32, hi: u32) -> u64 {
+        if hi <= lo {
+            return 0;
+        }
+        // VRAM overlap?
+        let vlo = lo.max(0x0600_0000);
+        let vhi = hi.min(0x0601_8000);
+        if vlo < vhi {
+            let a = (vlo - 0x0600_0000) as usize;
+            let b = ((vhi - 0x0600_0000) as usize).min(a + 0x6000).min(self.vram.len());
+            return fnv1a64(&self.vram[a..b.max(a)]);
+        }
+        // Palette overlap? (palette ist u16[0x200]; Byte-Range -> Entry-Fenster,
+        // aufgaerundet -- reicht fuer Change-Detection)
+        let plo = lo.max(0x0500_0000);
+        let phi = hi.min(0x0500_0400);
+        if plo < phi {
+            let a = (plo - 0x0500_0000) as usize / 2;
+            let b = (((phi - 0x0500_0000) as usize) + 1) / 2;
+            let b = b.min(self.palette.len());
+            let mut v = Vec::with_capacity((b - a) * 2);
+            for i in a..b {
+                v.extend_from_slice(&self.palette[i].to_le_bytes());
+            }
+            return fnv1a64(&v);
+        }
+        // OAM overlap?
+        let olo = lo.max(0x0700_0000);
+        let ohi = hi.min(0x0700_0400);
+        if olo < ohi {
+            let a = (olo & 0x3FF) as usize;
+            let b = ((ohi & 0x3FF) as usize).max(a);
+            return fnv1a64(&self.oam[a..b.min(self.oam.len())]);
+        }
+        0
+    }
+
+    /// texwatch: sample-hash the source range of a DMA transfer (first 256
+    /// bytes of any mapped region; 0 = unmapped). Proves the LZ source data.
+    fn tw_hash_src(&self, lo: u32, hi: u32) -> u64 {
+        const SAMPLE: usize = 256;
+        if hi <= lo {
+            return 0;
+        }
+        if lo >= 0x0800_0000 && lo < 0x0A00_0000 {
+            // ROM (waitstate/mapped windows handled by cart; here raw rom)
+            let a = (lo - 0x0800_0000) as usize;
+            if a < self.rom.len() {
+                let end = ((hi - 0x0800_0000) as usize).min(self.rom.len());
+                let b = a + SAMPLE.min(end - a);
+                return fnv1a64(&self.rom[a..b]);
+            }
+            return 0;
+        }
+        if lo >= 0x0200_0000 && lo < 0x0280_0000 {
+            let a = (lo & 0x3F_FFFF) as usize;
+            let end = ((hi & 0x3F_FFFF) as usize).min(0x40000);
+            let b = a + SAMPLE.min(end.saturating_sub(a));
+            return fnv1a64(&self.ewram[a..b.max(a)]);
+        }
+        if lo >= 0x0300_0000 && lo < 0x0300_8000 {
+            let a = (lo & 0x7FFF) as usize;
+            let end = ((hi & 0x7FFF) as usize).min(0x8000);
+            let b = a + SAMPLE.min(end.saturating_sub(a));
+            return fnv1a64(&self.iwram[a..b.max(a)]);
+        }
+        if lo >= 0x0600_0000 && lo < 0x0601_8000 {
+            let a = (lo - 0x0600_0000) as usize;
+            let end = ((hi - 0x0600_0000) as usize).min(0x18000);
+            let b = a + SAMPLE.min(end.saturating_sub(a));
+            return fnv1a64(&self.vram[a..b.max(a)]);
+        }
+        0
     }
 
     /// Enable the 0x0D000000 diagnostic scratch region (size bytes, zeroed).
@@ -659,6 +760,12 @@ impl Bus {
     /// C++ if-chains exactly (including the write32/write8 quirk that
     /// stores DISPSTAT flag bits raw while write16 masks them off).
     fn io_write(&mut self, a: u32, val: u32, size: u8) {
+        // texwatch: DISPCNT (mode/BG enables) -- texture-relevant state change.
+        if a == 0x0400_0000 {
+            if let Some(tw) = self.texwatch.as_mut() {
+                tw.push_dispcnt(val as u16);
+            }
+        }
         if (0x0400_0100..0x0400_0110).contains(&a) {
             // Step 06: live Timers block; NOT stored in the registry.
             self.timers.on_write(a, val, size);
@@ -791,6 +898,36 @@ impl Bus {
         let mut dst = self.dma.ch[c].dad;
         let dad0 = self.dma.ch[c].dad;
 
+        // ---- texwatch: range + pre-hash (gated) ----
+        let watch = self.texwatch.is_some();
+        let mut tw_meta: Option<(u32, u32, u32, u32, u64, u64, u32, u32)> = None;
+        if watch {
+            let n_bytes = (n as u64 * u64::from(step)) as u32;
+            let (dst_lo, dst_hi) = match dc {
+                0 => (dst, dst.wrapping_add(n_bytes)),
+                1 => (dst.wrapping_sub(n_bytes), dst),
+                2 => (dst, dst.wrapping_add(step)),
+                _ => {
+                    let lo = dst.min(dad0);
+                    let hi = dst.max(dad0).wrapping_add(n_bytes);
+                    (lo, hi)
+                }
+            };
+            let (src_lo, src_hi) = match sc {
+                0 => (src, src.wrapping_add(n_bytes)),
+                1 => (src.wrapping_sub(n_bytes), src),
+                _ => (src, src.wrapping_add(step)),
+            };
+            let h_dst_pre = self.tw_hash_dst(dst_lo, dst_hi);
+            let h_src = self.tw_hash_src(src_lo, src_hi);
+            let src0 = src;
+            let dst0 = dst;
+            tw_meta = Some((dst_lo, dst_hi, src_lo, src_hi, h_dst_pre, h_src, src0, dst0));
+            if let Some(tw) = self.texwatch.as_mut() {
+                tw.tw_in_dma = true;
+            }
+        }
+
         for i in 0..n {
             // mGBA dma.c:310 — pass remaining count as writeSize for EEPROM.
             if !w32 {
@@ -818,6 +955,35 @@ impl Bus {
                 dst = dst.wrapping_sub(step);
             } else if dc == 3 {
                 dst = dad0; // increment + reload
+            }
+        }
+
+        if watch {
+            let h_dst_post = {
+                let (dst_lo, dst_hi, _, _, _, _, _, _) = tw_meta.unwrap();
+                self.tw_hash_dst(dst_lo, dst_hi)
+            };
+            if let Some(tw) = self.texwatch.as_mut() {
+                tw.tw_in_dma = false;
+                let (dst_lo, dst_hi, src_lo, src_hi, h_pre, h_src, src0, dst0) =
+                    tw_meta.unwrap();
+                tw.push(Event::Dma(DmaEvent {
+                    ch: c as u8,
+                    src: src0,
+                    dst: dst0,
+                    transfers: n,
+                    unit: step as u8,
+                    timing: self.dma.ch[c].timing() as u8,
+                    repeat: self.dma.ch[c].repeat(),
+                    dst_lo,
+                    dst_hi,
+                    dst_region: Region::of(dst0),
+                    dst_hash_pre: h_pre,
+                    dst_hash_post: h_dst_post,
+                    src_hash: h_src,
+                    src_lo,
+                    src_hi,
+                }));
             }
         }
 
@@ -1114,6 +1280,13 @@ impl Bus {
             self.cart.eeprom_dma_write((v >> 16) as u16, ws);
         }
         // ROM writes: ignored.
+        // texwatch: CPU writes into texture regions (gated; DMA-internal
+        // unit-writes are suppressed via tw_in_dma in TexWatch::push_cpu).
+        if self.texwatch.is_some() && Region::is_texture(a) {
+            if let Some(tw) = self.texwatch.as_mut() {
+                tw.push_cpu(pc, a, 4, v);
+            }
+        }
         self.trace_emit(a, v, 4, pc, true);
     }
 
@@ -1149,6 +1322,11 @@ impl Bus {
             self.cart.eeprom_dma_write(v, ws);
         }
         // ROM writes: ignored.
+        if self.texwatch.is_some() && Region::is_texture(a) {
+            if let Some(tw) = self.texwatch.as_mut() {
+                tw.push_cpu(pc, a, 2, u32::from(v));
+            }
+        }
         self.trace_emit(a, u32::from(v), 2, pc, true);
     }
 
@@ -1189,6 +1367,11 @@ impl Bus {
             self.cart.eeprom_dma_write(u16::from(v), ws);
         }
         // ROM writes: ignored.
+        if self.texwatch.is_some() && Region::is_texture(a) {
+            if let Some(tw) = self.texwatch.as_mut() {
+                tw.push_cpu(pc, a, 1, u32::from(v));
+            }
+        }
         self.trace_emit(a, u32::from(v), 1, pc, true);
     }
 }

@@ -31,3 +31,4 @@ pub mod debuglog;
 pub mod disasm;
 pub mod timers;
 pub mod trace;
+pub mod texwatch;
