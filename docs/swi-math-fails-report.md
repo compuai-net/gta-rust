@@ -101,19 +101,36 @@ Loop, weicht aber um Konstanten (−3…−36, nicht konstant) von den Pins ab
 (Pins likely auf mGBA aufgezeichnet) → Zyklus-Abgleich-Befragung, eigener Strang.
 Betroffen: Div 4, DivArm 3, Sqrt 3, ArcTan 3, ArcTan2 3, BgAffine 1.
 
-### 5.2 `ObjAffineSet` unter `--bios`: 13 Value-Fails (eigener Bug)
-Native 25/26 (1 Fail), aber `--bios` 13/26 — **alle Outputs `meas=0`** (erwartet
-256/181/… ). emibios' ObjAffineSet schreibt unter unserem `--bios`-Pfad keine
-bzw. Null-Outputs. **Präexistent** (unverändert durch Fix A). Separater
-`--bios`-Accuracy-Bug (evtl. weiteres Instruktions-/Flag-Muster in emibios'
-Affine-Mathematik) → Next Step.
+### 5.2 `ObjAffineSet` — KORREKTUR (verifiziert): kein Value-Bug, 25/26 in beiden Modi
+
+Die frühere Annahme („`--bios` 13/26, alle Outputs `meas=0`, eigener Value-Bug")
+lässt sich mit dem aktuellen Binärstand **nicht** reproduceen. Verifizierter
+Ist-Zustand (Case-Dump `swisuite --cases 5`, Release-Build vom aktuellen
+Quellstand; native **und** `--bios`):
+
+- **ObjAffineSet = 25/26 sowohl nativ als auch unter `--bios`.** Sämtliche
+  Value-Cases (`structure`, `ang 0x00/0x20/0x40/0x80/0xC0` × pa/pb/pc/pd,
+  `stride` pa–pd) liefern `exp == meas` (z. B. 256, 181, 4294967115 = −181).
+- Einziger Fail: `case[25] "cyc"` — ein **Timing-Pin** (Pin 169; nativ `meas=5`
+  = O(1)-Bridge, `--bios` `meas=95` = echter Loop). Das ist die in §5.1
+  beschriebene Timing-Pin-Kategorie, **kein** Value-/Carry-/Flag-Bug.
+
+Damit entfällt „ObjAffineSet `--bios` Zero-Output" als Value-Bug: die
+Affine-SWI rechnet unter `--bios` **korrekt**; es bleibt nur der Zyklus-Timing-
+Abgleich (§5.1 / §6.2).
+
+**Verifizierter Gesamtstand (direkt gemessen, `--cases`/Summary):** nativ
+**160/531**, `--bios` **158/531**. Die MATH-Value-Berechnung ist durchgängig
+korrekt — belegt auch für nicht-Affine-Suiten: `Sqrt` (Value-Case `floor
+result` PASS, nur `cyc[0..2]` als Timing-Pins fail) und `Div` (Value-Cases 0–12
+PASS, alle 4 Fails = `cyc[0..3]`-Timing-Pins, z. B. cyc[0] 250 vs Pin 270).
 
 ## 6. Next Steps (priorisiert)
 
-1. **ObjAffineSet `--bios` Zero-Output** (--bios-only Value-Bug): Instruction-
-   Trace des emibios-ObjAffineSet unter `--bios` vs. mGBA-Diff; vermutlich
-   weiteres Carry-/Flag-Muster Analog zu Fix A. Höchste Priorität (echter
-   Value-Bug, nicht Timing).
+1. ~~**ObjAffineSet `--bios` Zero-Output**~~ — **ENTFÄLLEN (siehe §5.2-Korrektur):
+   kein Value-Bug.** Verifiziert 25/26 in beiden Modi, alle Value-Cases korrekt
+   (`exp == meas`); es bleibt nur der `cyc`-Timing-Pin (§5.1). Nicht als
+   Value-Bug weiterverfolgen.
 2. **`--bios` Timing-Abgleich**: gemessene `cyc` vs. Pins (−3…−36, nicht
    konstant) — Harness-Overhead bzw. Zyklus-Abgleich der Shift-Loop prüfen.
    Mittlere Priorität (Accuracy, keine Value-Korrektheit).
