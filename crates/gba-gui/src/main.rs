@@ -15,7 +15,8 @@
 //!           (the 8887b4c headless lesson: audio is an OPTIONAL subsystem,
 //!           never fatal -- SDL 2.32's dummy audio driver is demand-only)
 //!   keys  : arrows = D-pad, Z=A, X=B, A=L, S=R, Enter=Start, Space=Select
-//!   hotkeys: F2 menu (load ROM / BIOS toggle / debugger / states),
+//!   hotkeys: persistent TOP MENU BAR (File/Debug/View/Help, mouse
+//!            clickable), F2 menu (load ROM / BIOS toggle / debugger / states),
 //!            F1 save state, F3 load state, F4 save+load round-trip check,
 //!           P pause, Tab fast-forward, F fullscreen, F8 screenshot (PPM),
 //!           -/= window scale, Esc quit
@@ -38,6 +39,7 @@
 mod sdl;
 mod font;
 mod overlay;
+mod menubar;
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -213,6 +215,9 @@ struct Gui {
     rom_dir: String,
     rom_paths: Vec<String>,
     bios_path: String,
+    /// Persistent top menu bar (menubar.rs): its texture + open/hover state.
+    bar_tex: *mut sdl::SDL_Texture,
+    bar: menubar::BarState,
 }
 
 impl Gui {
@@ -234,9 +239,10 @@ impl Gui {
         }
     }
 
-    fn present_frame(&mut self) {
-        // Copy the framebuffer + (debugger only) a CPU snapshot under the
-        // lock, convert/draw outside it.
+    /// Compose one frame: (game ARGB 240x160, bar ARGB 240x12). Draws the
+    /// F2 overlay and -- while a top-bar dropdown is open -- the dropdown on
+    /// the top game rows; the bar itself is a separate texture.
+    fn compose(&mut self) -> (Vec<u32>, Vec<u32>) {
         let (fb, dbg): (Vec<u32>, Option<overlay::DbgInfo>) = {
             let mut m = self.machine.lock().unwrap();
             let dbg = if self.ov.screen == overlay::Screen::Debug {
@@ -250,25 +256,63 @@ impl Gui {
         if self.ov.is_open() {
             overlay::draw(&mut argb, K_FB_W, K_FB_H, &self.ov, dbg.as_ref());
         }
+        let menus = self.build_menus();
+        if let Some(mi) = self.bar.open {
+            if let Some(menu) = menus.get(mi) {
+                let x0 = menubar::bar_rects(&menus)[mi].0;
+                menubar::draw_drop(&mut argb, K_FB_W, menu, x0, self.bar.sel);
+            }
+        }
+        let mut bar_buf = vec![0u32; menubar::BAR_W * menubar::BAR_H];
+        menubar::draw_bar(&mut bar_buf, &menus, &self.bar);
+        (argb, bar_buf)
+    }
+
+    fn present_frame(&mut self) {
+        let (argb, bar_buf) = self.compose();
         let mut pixels: *mut std::os::raw::c_void = std::ptr::null_mut();
         let mut pitch: std::os::raw::c_int = 0;
         let rc =
             unsafe { sdl::SDL_LockTexture(self.tex, std::ptr::null(), &mut pixels, &mut pitch) };
-        if rc != 0 || pixels.is_null() {
-            return;
+        if rc == 0 && !pixels.is_null() {
+            let pitch = pitch as usize;
+            let row_b = K_FB_W * 4;
+            for y in 0..K_FB_H {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(pixels.add(y * pitch) as *mut u32, row_b / 4)
+                };
+                dst.copy_from_slice(&argb[y * K_FB_W..(y + 1) * K_FB_W]);
+            }
         }
-        let pitch = pitch as usize;
-        let row_b = K_FB_W * 4;
-        for y in 0..K_FB_H {
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(pixels.add(y * pitch) as *mut u32, row_b / 4)
-            };
-            dst.copy_from_slice(&argb[y * K_FB_W..(y + 1) * K_FB_W]);
+        unsafe { sdl::SDL_UnlockTexture(self.tex); }
+        // menubar texture (240x12 logical)
+        let mut bpixels: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let mut bpitch: std::os::raw::c_int = 0;
+        let brc = unsafe {
+            sdl::SDL_LockTexture(self.bar_tex, std::ptr::null(), &mut bpixels, &mut bpitch)
+        };
+        if brc == 0 && !bpixels.is_null() {
+            let bpitch = bpitch as usize;
+            let row_b = menubar::BAR_W * 4;
+            for y in 0..menubar::BAR_H {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        bpixels.add(y * bpitch) as *mut u32,
+                        row_b / 4,
+                    )
+                };
+                dst.copy_from_slice(&bar_buf[y * menubar::BAR_W..(y + 1) * menubar::BAR_W]);
+            }
         }
         unsafe {
-            sdl::SDL_UnlockTexture(self.tex);
+            sdl::SDL_UnlockTexture(self.bar_tex);
             sdl::SDL_RenderClear(self.ren);
-            sdl::SDL_RenderCopy(self.ren, self.tex, std::ptr::null(), std::ptr::null());
+            let s = self.scale;
+            let bar_win = (menubar::BAR_H as i32) * s;
+            let game_dst = sdl::SDL_Rect { x: 0, y: bar_win, w: 240 * s, h: 160 * s };
+            let bar_dst = sdl::SDL_Rect { x: 0, y: 0, w: 240 * s, h: bar_win };
+            sdl::SDL_RenderCopy(self.ren, self.tex, std::ptr::null(), &game_dst);
+            sdl::SDL_RenderCopy(self.ren, self.bar_tex, std::ptr::null(), &bar_dst);
             sdl::SDL_RenderPresent(self.ren);
         }
     }
@@ -352,7 +396,11 @@ impl Gui {
 
     fn resize_window(&self) {
         unsafe {
-            sdl::SDL_SetWindowSize(self.win, 240 * self.scale, 160 * self.scale);
+            sdl::SDL_SetWindowSize(
+                self.win,
+                240 * self.scale,
+                (160 + menubar::BAR_H as i32) * self.scale,
+            );
         }
     }
 
@@ -402,6 +450,27 @@ impl Gui {
             if e.ty == sdl::SDL_KEYDOWN {
                 self.menu_key(e.key_scancode());
             }
+            return;
+        }
+        // Top menu bar: an open dropdown consumes mouse+keys; otherwise only
+        // hover/click on the bar strip is handled here (game keys below).
+        if self.bar.open.is_some() {
+            match e.ty {
+                sdl::SDL_MOUSEMOTION => self.bar_motion(e.mouse_x(), e.mouse_y()),
+                sdl::SDL_MOUSEBUTTONDOWN if e.mouse_button() == 1 => {
+                    self.bar_click(e.mouse_x(), e.mouse_y())
+                }
+                sdl::SDL_KEYDOWN => self.bar_key(e.key_scancode()),
+                _ => {}
+            }
+            return;
+        }
+        if e.ty == sdl::SDL_MOUSEMOTION {
+            self.bar_motion(e.mouse_x(), e.mouse_y());
+            return;
+        }
+        if e.ty == sdl::SDL_MOUSEBUTTONDOWN && e.mouse_button() == 1 {
+            self.bar_click(e.mouse_x(), e.mouse_y());
             return;
         }
         if e.ty != sdl::SDL_KEYDOWN && e.ty != sdl::SDL_KEYUP {
@@ -737,6 +806,252 @@ impl Gui {
         drop(g);
         self.ov.status = format!("dump -> {}", path);
     }
+
+    // --- persistent top menu bar -------------------------------------------
+
+    /// Build the bar menus fresh (labels depend on BIOS/pause/fast state).
+    fn build_menus(&self) -> Vec<menubar::Menu> {
+        use menubar::{Action, Item, Menu};
+        let it = |label: &str, action: Action| Item { label: label.to_string(), action };
+        vec![
+            Menu {
+                label: "File",
+                items: vec![
+                    it("Load ROM...", Action::LoadRom),
+                    it(
+                        if self.ov.bios_on { "BIOS: ON" } else { "BIOS: OFF" },
+                        Action::BiosToggle,
+                    ),
+                    it("Reload ROM", Action::ReloadRom),
+                    it("Save state", Action::SaveState),
+                    it("Load state", Action::LoadState),
+                    it("Screenshot", Action::Screenshot),
+                    it(if self.paused { "Resume" } else { "Pause" }, Action::Pause),
+                    it("Quit", Action::Quit),
+                ],
+            },
+            Menu {
+                label: "Debug",
+                items: vec![
+                    it("Debugger (CPU state)", Action::Debugger),
+                    it("Write core dump", Action::DumpLog),
+                ],
+            },
+            Menu {
+                label: "View",
+                items: vec![
+                    it(if self.paused { "Resume" } else { "Pause" }, Action::Pause),
+                    it("Fullscreen", Action::Fullscreen),
+                    it(
+                        if self.fast { "Normal speed" } else { "Fast-forward" },
+                        Action::Fast,
+                    ),
+                    it("Bigger window", Action::ScaleUp),
+                    it("Smaller window", Action::ScaleDown),
+                ],
+            },
+            Menu {
+                label: "Help",
+                items: vec![it("Full menu (F2)", Action::Help)],
+            },
+        ]
+    }
+
+    /// Window pixels -> logical bar/game-buffer pixels.
+    fn to_logical(&self, wx: i32, wy: i32) -> (usize, usize) {
+        let s = self.scale.max(1);
+        let lx = if wx > 0 { (wx / s) as usize } else { 0 };
+        let ly = if wy > 0 { (wy / s) as usize } else { 0 };
+        (lx, ly)
+    }
+
+    fn bar_open_menu(&mut self, mi: usize) {
+        self.bar.open = Some(mi);
+        self.bar.sel = 0;
+    }
+
+    fn bar_close(&mut self) {
+        self.bar.open = None;
+        self.bar.hover = None;
+    }
+
+    /// Mouse moved: hover-highlight bar labels; switch the dropdown when the
+    /// cursor crosses another label while one is open (classic behaviour).
+    fn bar_motion(&mut self, wx: i32, wy: i32) {
+        let (lx, ly) = self.to_logical(wx, wy);
+        let menus = self.build_menus();
+        let hit = menubar::hit_bar(&menus, lx, ly);
+        if self.bar.open.is_some() {
+            if let Some(mi) = hit {
+                if Some(mi) != self.bar.open {
+                    self.bar_open_menu(mi);
+                }
+            }
+        } else {
+            self.bar.hover = hit;
+        }
+    }
+
+    /// Left click: open/switch/close dropdowns, activate rows.
+    fn bar_click(&mut self, wx: i32, wy: i32) {
+        let (lx, ly) = self.to_logical(wx, wy);
+        let menus = self.build_menus();
+        if let Some(mi) = self.bar.open {
+            if ly < menubar::BAR_H {
+                // click on a bar label: switch (or close the same one)
+                match menubar::hit_bar(&menus, lx, ly) {
+                    Some(j) if j != mi => self.bar_open_menu(j),
+                    _ => self.bar_close(),
+                }
+                return;
+            }
+            let gye = ly - menubar::BAR_H;
+            let x0 = menubar::bar_rects(&menus)[mi].0;
+            match menubar::hit_drop(&menus[mi], x0, lx, gye) {
+                Some(row) => {
+                    let action = menus[mi].items[row].action;
+                    self.bar_close();
+                    self.bar_action(action);
+                }
+                None => self.bar_close(),
+            }
+            return;
+        }
+        if let Some(mi) = menubar::hit_bar(&menus, lx, ly) {
+            self.bar_open_menu(mi);
+        }
+    }
+
+    /// Keys while a dropdown is open (the bar consumes everything).
+    fn bar_key(&mut self, sc: u32) {
+        if sc == sdl::SC_ESCAPE || sc == sdl::SC_F2 {
+            self.bar_close();
+            return;
+        }
+        let Some(mi) = self.bar.open else { return };
+        let menus = self.build_menus();
+        let n = menus.len();
+        match sc {
+            sdl::SC_UP | sdl::SC_W => {
+                if self.bar.sel > 0 {
+                    self.bar.sel -= 1;
+                }
+            }
+            sdl::SC_DOWN | sdl::SC_S => {
+                if self.bar.sel + 1 < menus[mi].items.len() {
+                    self.bar.sel += 1;
+                }
+            }
+            sdl::SC_LEFT | sdl::SC_A => {
+                self.bar_open_menu((mi + n - 1) % n);
+            }
+            sdl::SC_RIGHT | sdl::SC_D => {
+                self.bar_open_menu((mi + 1) % n);
+            }
+            sdl::SC_RETURN => {
+                let last = menus[mi].items.len() - 1;
+                let action = menus[mi].items[self.bar.sel.min(last)].action;
+                self.bar_close();
+                self.bar_action(action);
+            }
+            _ => {}
+        }
+    }
+
+    fn bar_action(&mut self, a: menubar::Action) {
+        use menubar::Action as A;
+        match a {
+            A::LoadRom => self.scan_roms(),
+            A::BiosToggle => {
+                if self.bios_path.is_empty() {
+                    eprintln!("gui: no BIOS path -- start with --bios <file>");
+                } else {
+                    self.ov.bios_on = !self.ov.bios_on;
+                    self.reload_rom();
+                    eprintln!(
+                        "gui: BIOS {} -- ROM reloaded",
+                        if self.ov.bios_on { "ON" } else { "OFF" }
+                    );
+                }
+            }
+            A::ReloadRom => self.reload_rom(),
+            A::Debugger => {
+                self.ov.screen = overlay::Screen::Debug;
+                self.ov.status.clear();
+            }
+            A::DumpLog => self.dump_debug_log(),
+            A::SaveState => {
+                self.do_save_state();
+            }
+            A::LoadState => {
+                self.do_load_state();
+            }
+            A::Screenshot => {
+                let p = if self.screenshot_path.is_empty() {
+                    "gui_screenshot.ppm".to_string()
+                } else {
+                    self.screenshot_path.clone()
+                };
+                self.write_screenshot(&p);
+            }
+            A::Pause => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.release_all();
+                }
+            }
+            A::Fullscreen => {
+                self.fullscreen = !self.fullscreen;
+                unsafe {
+                    sdl::SDL_SetWindowFullscreen(
+                        self.win,
+                        if self.fullscreen { sdl::SDL_WINDOW_FULLSCREEN } else { 0 },
+                    );
+                }
+            }
+            A::Fast => self.fast = !self.fast,
+            A::ScaleUp => {
+                if self.scale < 5 {
+                    self.scale += 1;
+                    self.resize_window();
+                }
+            }
+            A::ScaleDown => {
+                if self.scale > 1 {
+                    self.scale -= 1;
+                    self.resize_window();
+                }
+            }
+            A::Help => self.open_menu(),
+            A::Quit => self.quit = true,
+        }
+    }
+
+    /// Composite PPM (bar rows above the game rows) for headless menubar
+    /// verification: 240 x (BAR_H+160).
+    fn write_menubar_shot(&mut self, path: &str) -> bool {
+        let (argb, bar) = self.compose();
+        let total_rows = menubar::BAR_H + K_FB_H as usize;
+        let mut rgb = vec![0u8; menubar::BAR_W * total_rows * 3];
+        let mut i = 0usize;
+        for row in bar.iter().chain(argb.iter()) {
+            rgb[i * 3..i * 3 + 3]
+                .copy_from_slice(&[(row >> 16) as u8, (row >> 8) as u8, *row as u8]);
+            i += 1;
+        }
+        use std::io::Write;
+        let mut f = match std::fs::File::create(path) {
+            Ok(f) => f,
+            Err(_) => {
+                eprintln!("gui: cannot write menubar shot '{}'", path);
+                return false;
+            }
+        };
+        let _ = write!(f, "P6\n{} {}\n255\n", menubar::BAR_W, total_rows);
+        let _ = f.write_all(&rgb);
+        eprintln!("gui: menubar shot -> {}", path);
+        true
+    }
 }
 
 fn base_name(p: &str) -> String {
@@ -758,9 +1073,11 @@ fn usage() {
          \x20 --press A,B,UP     hold keys during the run (verification helper)\n\
          \x20 --state PATH       savestate file (default <rom>.gstate)\n\
          \x20 --inject-key SC,.. push synthetic key events (FFI-path test seam)\n\
+         \x20 --inject-click X,Y  push a synthetic mouse click (test seam)\n\
+         \x20 --menubar-shot PATH  write a 240x172 PPM (bar+game) at exit\n\
          \x20 --bios PATH        real GBA BIOS (emibios); menu can toggle+reload\n\
          \x20 --romdir PATH      ROM-browser directory (default: the ROM\'s dir)\n\
-         \x20 F2 opens the in-window menu: load ROM, BIOS toggle/reload,\n         \x20 debugger (live CPU view, [D] writes a core dump), states, shot.\n"
+         \x20 A persistent TOP MENU BAR (File/Debug/View/Help) sits above the\n         \x20 game view: mouse-clickable, arrows/Enter navigate, Esc closes.\n         \x20 F2 also opens the full in-window menu (ROM, BIOS, debugger).\n"
     );
 }
 
@@ -793,6 +1110,8 @@ fn run() {
     let mut inject_queue: Vec<u32> = Vec::new();
     let mut bios_path = String::new();
     let mut rom_dir = String::new();
+    let mut menubar_shot = String::new();
+    let mut inject_clicks: Vec<(i32, i32)> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -842,6 +1161,17 @@ fn run() {
             for s in list.split(',') {
                 if let Ok(sc) = s.trim().parse::<u32>() {
                     inject_queue.push(sc);
+                }
+            }
+        } else if a == "--menubar-shot" {
+            menubar_shot = next!("--menubar-shot");
+        } else if a == "--inject-click" {
+            let v = next!("--inject-click");
+            let parts: Vec<&str> = v.split(',').collect();
+            if parts.len() == 2 {
+                match (parts[0].trim().parse::<i32>(), parts[1].trim().parse::<i32>()) {
+                    (Ok(x), Ok(y)) => inject_clicks.push((x, y)),
+                    _ => eprintln!("gui: --inject-click needs X,Y (window pixels)"),
                 }
             }
         } else if a == "--bios" {
@@ -915,7 +1245,7 @@ fn run() {
             -1, // SDL_WINDOWPOS_CENTERED
             -1,
             240 * scale,
-            160 * scale,
+            (160 + menubar::BAR_H as i32) * scale,
             sdl::SDL_WINDOW_SHOWN,
         )
     };
@@ -954,6 +1284,24 @@ fn run() {
         };
         std::process::exit(2);
     }
+    let bar_tex = unsafe {
+        sdl::SDL_CreateTexture(
+            ren,
+            sdl::SDL_PIXELFORMAT_ARGB8888,
+            sdl::SDL_TEXTUREACCESS_STREAMING,
+            menubar::BAR_W as i32,
+            menubar::BAR_H as i32,
+        )
+    };
+    if bar_tex.is_null() {
+        eprintln!("gui: cannot create menubar texture: {}", sdl::last_error());
+        unsafe {
+            sdl::SDL_DestroyRenderer(ren);
+            sdl::SDL_DestroyWindow(win);
+            sdl::SDL_Quit()
+        };
+        std::process::exit(2);
+    }
 
     let rom_dir = if rom_dir.is_empty() {
         match rom_path.rfind('/') {
@@ -975,6 +1323,8 @@ fn run() {
         rom_dir,
         rom_paths: Vec::new(),
         bios_path: bios_path.clone(),
+        bar_tex,
+        bar: menubar::BarState::new(),
         win,
         ren,
         tex,
@@ -1003,6 +1353,15 @@ fn run() {
         gui.set_key(key, true);
     }
     // Test seam: synthetic keydowns through the real event queue.
+    // Test seams: synthetic events through the real queue. Clicks are pushed
+    // BEFORE keys so a --inject-click + --inject-key sequence models
+    // "open the menu with the mouse, then navigate with the keys".
+    for &(cx, cy) in inject_clicks.iter() {
+        let mut ev = sdl::SDL_Event::new();
+        ev.ty = sdl::SDL_MOUSEBUTTONDOWN;
+        ev.set_mouse_click(cx, cy);
+        unsafe { sdl::SDL_PushEvent(&mut ev) };
+    }
     let injects = gui.inject_queue.clone();
     for &sc in injects.iter() {
         let mut ev = sdl::SDL_Event::new();
@@ -1091,9 +1450,10 @@ fn run() {
         if frames_mode && gui.frames_run >= gui.frames_target {
             break;
         }
-        if gui.ov.is_open() {
-            // Menu open: freeze emulation, draw the overlay. In headless
-            // --frames mode the menu itself IS the verified frame, so stop.
+        if gui.ov.is_open() || gui.bar.is_open() {
+            // Menu open: freeze emulation, draw the overlay / bar dropdown.
+            // In headless --frames mode the menu itself IS the verified
+            // frame, so stop.
             gui.present_frame();
             if frames_mode {
                 break;
@@ -1142,6 +1502,9 @@ fn run() {
     gui.update_title();
     let exit_shot: String = gui.screenshot_path.clone();
     gui.write_screenshot(&exit_shot);
+    if !menubar_shot.is_empty() {
+        gui.write_menubar_shot(&menubar_shot);
+    }
     // Order matters: pause + close the device FIRST (guarantees the
     // callback never runs again), only then read and free the ctx.
     if gui.dev != 0 {
@@ -1169,6 +1532,7 @@ fn run() {
     );
     unsafe {
         sdl::SDL_DestroyTexture(gui.tex);
+        sdl::SDL_DestroyTexture(gui.bar_tex);
         sdl::SDL_DestroyRenderer(gui.ren);
         sdl::SDL_DestroyWindow(gui.win);
         sdl::SDL_Quit();

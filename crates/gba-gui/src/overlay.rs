@@ -80,7 +80,7 @@ fn set(px: &mut [u32], w: usize, x: usize, y: usize, c: u32) {
     }
 }
 
-fn rect(px: &mut [u32], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: u32) {
+pub(crate) fn rect(px: &mut [u32], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: u32) {
     let h = px.len() / w;
     for yy in y..y.saturating_add(rh).min(h) {
         for xx in x..x.saturating_add(rw).min(w) {
@@ -89,7 +89,7 @@ fn rect(px: &mut [u32], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: u
     }
 }
 
-fn outline(px: &mut [u32], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: u32) {
+pub(crate) fn outline(px: &mut [u32], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: u32) {
     let h = px.len() / w;
     for xx in x..x.saturating_add(rw).min(w) {
         set(px, w, xx, y, c);
@@ -102,7 +102,7 @@ fn outline(px: &mut [u32], w: usize, x: usize, y: usize, rw: usize, rh: usize, c
 }
 
 /// Draw one ASCII string (each glyph is an 8x10 cell; missing glyphs blank).
-fn text(px: &mut [u32], w: usize, x: usize, y: usize, s: &str, c: u32) {
+pub(crate) fn text(px: &mut [u32], w: usize, x: usize, y: usize, s: &str, c: u32) {
     for (i, b) in s.bytes().enumerate() {
         if let Some(g) = font::font_glyph(b) {
             for (row, &bits) in g.iter().enumerate() {

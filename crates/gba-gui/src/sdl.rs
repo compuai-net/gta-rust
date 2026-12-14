@@ -77,6 +77,31 @@ impl SDL_Event {
     pub fn set_key_state(&mut self, state: u8) {
         self.payload[8] = state;
     }
+    // --- mouse events (offsets verified with an offsetof C probe against
+    // the real SDL 2.32.8 headers; union payload starts at absolute byte 4)
+    /// SDL_MouseButtonEvent.button (absolute 16 -> payload 12).
+    pub fn mouse_button(&self) -> u8 {
+        self.payload[12]
+    }
+    /// SDL_MouseMotionEvent/MouseButtonEvent.x (absolute 20 -> payload 16).
+    pub fn mouse_x(&self) -> i32 {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&self.payload[16..20]);
+        i32::from_le_bytes(b)
+    }
+    /// SDL_MouseMotionEvent/MouseButtonEvent.y (absolute 24 -> payload 20).
+    pub fn mouse_y(&self) -> i32 {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&self.payload[20..24]);
+        i32::from_le_bytes(b)
+    }
+    /// Fill a synthetic SDL_MOUSEBUTTONDOWN (left button, window coords).
+    pub fn set_mouse_click(&mut self, x: i32, y: i32) {
+        self.payload[12] = 1; // SDL_BUTTON_LEFT
+        self.payload[13] = 1; // SDL_PRESSED
+        self.payload[16..20].copy_from_slice(&x.to_le_bytes());
+        self.payload[20..24].copy_from_slice(&y.to_le_bytes());
+    }
 }
 
 pub type SDL_AudioCallback =
@@ -110,6 +135,8 @@ pub const SDL_QUIT: u32 = 0x100;
 pub const SDL_WINDOWEVENT: u32 = 0x200;
 pub const SDL_KEYDOWN: u32 = 0x300;
 pub const SDL_KEYUP: u32 = 0x301;
+pub const SDL_MOUSEMOTION: u32 = 0x400;
+pub const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 // SDL_WindowEventID
 pub const SDL_WINDOWEVENT_HIDDEN: u8 = 2;
 pub const SDL_WINDOWEVENT_FOCUS_LOST: u8 = 13;
