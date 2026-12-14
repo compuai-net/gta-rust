@@ -15,7 +15,8 @@
 //!           (the 8887b4c headless lesson: audio is an OPTIONAL subsystem,
 //!           never fatal -- SDL 2.32's dummy audio driver is demand-only)
 //!   keys  : arrows = D-pad, Z=A, X=B, A=L, S=R, Enter=Start, Space=Select
-//!   hotkeys: F1 save state, F3 load state, F4 save+load round-trip check,
+//!   hotkeys: F2 menu (load ROM / BIOS toggle / debugger / states),
+//!            F1 save state, F3 load state, F4 save+load round-trip check,
 //!           P pause, Tab fast-forward, F fullscreen, F8 screenshot (PPM),
 //!           -/= window scale, Esc quit
 //!
@@ -35,6 +36,8 @@
 //!        --frames N runs exactly N frames then exits (headless verification
 //!        mode; no audio device by default, manual pump instead).
 mod sdl;
+mod font;
+mod overlay;
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -98,6 +101,41 @@ fn rgb555_to_rgb888(v: u32) -> [u8; 3] {
         ((g5 << 3) | (g5 >> 2)) as u8,
         ((b5 << 3) | (b5 >> 2)) as u8,
     ]
+}
+
+/// RGB555 framebuffer -> ARGB8888 staging buffer (same formula as before).
+fn fb_to_argb(fb: &[u32]) -> Vec<u32> {
+    let mut argb = vec![0u32; fb.len()];
+    for (i, &v) in fb.iter().enumerate() {
+        let rgb = rgb555_to_rgb888(v);
+        argb[i] =
+            0xFF00_0000 | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
+    }
+    argb
+}
+
+/// Live CPU snapshot for the debugger overlay (call under the machine lock;
+/// IE/IF/DMA reads go through the pure MMIO read path).
+fn build_dbg_info(m: &mut Machine) -> overlay::DbgInfo {
+    let pc = m.cpu.r[15];
+    let mut dma = [ (0u32, 0u16); 4 ];
+    for (i, slot) in dma.iter_mut().enumerate() {
+        let base = 0x0400_00B0u32 + i as u32 * 12;
+        let ctl = m.bus.read32(base, pc, false);
+        let cnt = m.bus.read16(base + 0xA, pc, false);
+        *slot = (ctl, cnt);
+    }
+    overlay::DbgInfo {
+        regs: m.cpu.r,
+        cpsr: m.cpu.cpsr,
+        thumb: m.cpu.thumb,
+        ime: m.cpu.ime,
+        halted: m.cpu.halted,
+        cycles: m.cpu.cycles,
+        ie: m.bus.read16(0x0400_0200, pc, false),
+        iff: m.bus.read16(0x0400_0202, pc, false),
+        dma,
+    }
 }
 
 /// Shared state for the SDL audio callback (raw pointer to the callback
@@ -167,6 +205,14 @@ struct Gui {
     /// speed reporting (C++ t0 / emuMsEma)
     t0: std::time::Instant,
     emu_ms_ema: f64,
+    /// F2 menu / debugger overlay state.
+    ov: overlay::Overlay,
+    /// ROM being run (for menu reload), its directory (ROM browser)
+    /// and the browser's resolved paths, BIOS path + toggle state.
+    rom_path: String,
+    rom_dir: String,
+    rom_paths: Vec<String>,
+    bios_path: String,
 }
 
 impl Gui {
@@ -189,11 +235,21 @@ impl Gui {
     }
 
     fn present_frame(&mut self) {
-        // Copy the framebuffer under the lock, convert outside it.
-        let (fb, w, h): (Vec<u32>, usize, usize) = {
-            let m = self.machine.lock().unwrap();
-            (m.fb().to_vec(), K_FB_W, K_FB_H)
+        // Copy the framebuffer + (debugger only) a CPU snapshot under the
+        // lock, convert/draw outside it.
+        let (fb, dbg): (Vec<u32>, Option<overlay::DbgInfo>) = {
+            let mut m = self.machine.lock().unwrap();
+            let dbg = if self.ov.screen == overlay::Screen::Debug {
+                Some(build_dbg_info(&mut m))
+            } else {
+                None
+            };
+            (m.fb().to_vec(), dbg)
         };
+        let mut argb = fb_to_argb(&fb);
+        if self.ov.is_open() {
+            overlay::draw(&mut argb, K_FB_W, K_FB_H, &self.ov, dbg.as_ref());
+        }
         let mut pixels: *mut std::os::raw::c_void = std::ptr::null_mut();
         let mut pitch: std::os::raw::c_int = 0;
         let rc =
@@ -202,17 +258,12 @@ impl Gui {
             return;
         }
         let pitch = pitch as usize;
-        for y in 0..h {
-            let row = unsafe { pixels.add(y * pitch) } as *mut u32;
-            for x in 0..w {
-                let rgb = rgb555_to_rgb888(fb[y * w + x]);
-                unsafe {
-                    *row.add(x) = 0xFF00_0000
-                        | ((rgb[0] as u32) << 16)
-                        | ((rgb[1] as u32) << 8)
-                        | (rgb[2] as u32);
-                }
-            }
+        let row_b = K_FB_W * 4;
+        for y in 0..K_FB_H {
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(pixels.add(y * pitch) as *mut u32, row_b / 4)
+            };
+            dst.copy_from_slice(&argb[y * K_FB_W..(y + 1) * K_FB_W]);
         }
         unsafe {
             sdl::SDL_UnlockTexture(self.tex);
@@ -239,13 +290,22 @@ impl Gui {
         if path.is_empty() {
             return false;
         }
-        let fb: Vec<u32> = {
-            let m = self.machine.lock().unwrap();
-            m.fb().to_vec()
+        let (fb, dbg): (Vec<u32>, Option<overlay::DbgInfo>) = {
+            let mut m = self.machine.lock().unwrap();
+            let dbg = if self.ov.screen == overlay::Screen::Debug {
+                Some(build_dbg_info(&mut m))
+            } else {
+                None
+            };
+            (m.fb().to_vec(), dbg)
         };
-        let mut rgb = vec![0u8; fb.len() * 3];
-        for (i, &v) in fb.iter().enumerate() {
-            rgb[i * 3..i * 3 + 3].copy_from_slice(&rgb555_to_rgb888(v));
+        let mut argb = fb_to_argb(&fb);
+        if self.ov.is_open() {
+            overlay::draw(&mut argb, K_FB_W, K_FB_H, &self.ov, dbg.as_ref());
+        }
+        let mut rgb = vec![0u8; argb.len() * 3];
+        for (i, &v) in argb.iter().enumerate() {
+            rgb[i * 3..i * 3 + 3].copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8]);
         }
         use std::io::Write;
         let mut f = match std::fs::File::create(path) {
@@ -275,12 +335,14 @@ impl Gui {
         };
         let speed = if speed > 999.0 { 999.0 } else { speed };
         let title = format!(
-            "gba_gui -- {} -- {:.0}% ({:.1} fps{}{})",
+            "gba_gui -- {} -- {:.0}% ({:.1} fps{}{}{}{})",
             self.rom_name,
             speed,
             fps,
             if self.paused { " [PAUSED]" } else { "" },
-            if self.fast { " [FAST]" } else { "" }
+            if self.fast { " [FAST]" } else { "" },
+            if self.ov.is_open() { " [MENU]" } else { "" },
+            if self.ov.bios_on { " [BIOS]" } else { "" }
         );
         unsafe {
             let c = std::ffi::CString::new(title).unwrap();
@@ -335,6 +397,13 @@ impl Gui {
             }
             return;
         }
+        // Overlay menus consume ALL keys while open (game keys never leak).
+        if self.ov.is_open() {
+            if e.ty == sdl::SDL_KEYDOWN {
+                self.menu_key(e.key_scancode());
+            }
+            return;
+        }
         if e.ty != sdl::SDL_KEYDOWN && e.ty != sdl::SDL_KEYUP {
             return;
         }
@@ -342,6 +411,10 @@ impl Gui {
         let sc = e.key_scancode();
         if down {
             match sc {
+                sdl::SC_F2 => {
+                    self.open_menu();
+                    return;
+                }
                 sdl::SC_ESCAPE => {
                     self.quit = true;
                     return;
@@ -421,6 +494,249 @@ impl Gui {
             }
         }
     }
+    // --- F2 menu / debugger -------------------------------------------------
+
+    fn open_menu(&mut self) {
+        self.ov.status.clear();
+        self.ov.sel = 0;
+        self.ov.scroll = 0;
+        self.build_main_menu();
+    }
+
+    fn build_main_menu(&mut self) {
+        use overlay::Screen;
+        self.ov.screen = Screen::Main;
+        self.ov.title = format!("GBA MENU -- {}", self.rom_name);
+        self.ov.items = vec![
+            "Load ROM...".to_string(),
+            if self.ov.bios_on {
+                "BIOS: ON (Reload to apply)".to_string()
+            } else {
+                "BIOS: OFF".to_string()
+            },
+            "Reload ROM".to_string(),
+            "Debugger (CPU state, [D] dump)".to_string(),
+            "Save state".to_string(),
+            "Load state".to_string(),
+            "Screenshot".to_string(),
+            if self.paused { "Resume".to_string() } else { "Pause".to_string() },
+            "Quit".to_string(),
+        ];
+        self.ov.footer = "UP/DN move  ENTER select  ESC close";
+        if self.ov.sel >= self.ov.items.len() {
+            self.ov.sel = 0;
+        }
+    }
+
+    fn close_menu(&mut self) {
+        self.ov.screen = overlay::Screen::Off;
+        self.ov.status.clear();
+    }
+
+    fn menu_move(&mut self, delta: isize) {
+        if self.ov.items.is_empty() {
+            return;
+        }
+        let n = self.ov.items.len() as isize;
+        let mut sel = self.ov.sel as isize + delta;
+        if sel < 0 {
+            sel = 0;
+        }
+        if sel >= n {
+            sel = n - 1;
+        }
+        self.ov.sel = sel as usize;
+        // keep the selection inside the 10-row window
+        if self.ov.sel < self.ov.scroll {
+            self.ov.scroll = self.ov.sel;
+        }
+        if self.ov.sel >= self.ov.scroll + 10 {
+            self.ov.scroll = self.ov.sel - 9;
+        }
+    }
+
+    /// Build the live CPU snapshot for the debugger view (machine locked).
+    fn menu_key(&mut self, sc: u32) {
+        use overlay::Screen as S;
+        match self.ov.screen {
+            S::Off => {}
+            S::Main => match sc {
+                sdl::SC_F2 | sdl::SC_ESCAPE => self.close_menu(),
+                sdl::SC_UP | sdl::SC_W => self.menu_move(-1),
+                sdl::SC_DOWN | sdl::SC_S => self.menu_move(1),
+                sdl::SC_RETURN => self.menu_activate(),
+                _ => {}
+            },
+            S::RomList => match sc {
+                sdl::SC_F2 => self.close_menu(),
+                sdl::SC_ESCAPE | sdl::SC_BACKSPACE => {
+                    self.ov.sel = 0;
+                    self.ov.scroll = 0;
+                    self.build_main_menu();
+                }
+                sdl::SC_UP | sdl::SC_W => self.menu_move(-1),
+                sdl::SC_DOWN | sdl::SC_S => self.menu_move(1),
+                sdl::SC_RETURN => self.load_rom_selected(),
+                _ => {}
+            },
+            S::Debug => match sc {
+                sdl::SC_F2 | sdl::SC_ESCAPE | sdl::SC_B | sdl::SC_BACKSPACE => {
+                    self.build_main_menu();
+                    self.ov.sel = 3; // back on the Debugger item
+                }
+                sdl::SC_D => self.dump_debug_log(),
+                _ => {}
+            },
+        }
+    }
+
+    fn menu_activate(&mut self) {
+        use overlay::Screen as S;
+        match self.ov.sel {
+            0 => self.scan_roms(),
+            1 => {
+                if self.bios_path.is_empty() {
+                    self.ov.status = "No BIOS path -- start with --bios <file>".to_string();
+                } else {
+                    self.ov.bios_on = !self.ov.bios_on;
+                    self.ov.status =
+                        if self.ov.bios_on { "BIOS ON -- Reload ROM to apply".to_string() }
+                        else { "BIOS OFF -- Reload ROM to apply".to_string() };
+                    self.build_main_menu();
+                }
+            }
+            2 => self.reload_rom(),
+            3 => {
+                self.ov.screen = S::Debug;
+                self.ov.status.clear();
+            }
+            4 => {
+                let ok = self.do_save_state();
+                self.ov.status = if ok { "state saved".to_string() } else { "save FAILED".to_string() };
+            }
+            5 => {
+                let ok = self.do_load_state();
+                self.ov.status = if ok { "state loaded".to_string() } else { "load FAILED".to_string() };
+            }
+            6 => {
+                let p = if self.screenshot_path.is_empty() {
+                    "gui_screenshot.ppm".to_string()
+                } else {
+                    self.screenshot_path.clone()
+                };
+                let ok = self.write_screenshot(&p);
+                self.ov.status = if ok { format!("shot -> {}", p) } else { "screenshot FAILED".to_string() };
+            }
+            7 => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.release_all();
+                }
+                self.ov.status = if self.paused { "paused".to_string() } else { "running".to_string() };
+                self.build_main_menu();
+            }
+            8 => self.quit = true,
+            _ => {}
+        }
+    }
+
+    /// Fill the ROM browser from `rom_dir` (*.gba, sorted).
+    fn scan_roms(&mut self) {
+        let mut found: Vec<(String, String)> = Vec::new();
+        match std::fs::read_dir(&self.rom_dir) {
+            Ok(rd) => {
+                for ent in rd.flatten() {
+                    let path = ent.path();
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if path.is_file()
+                        && path.extension().map_or(false, |e| e.to_string_lossy().eq_ignore_ascii_case("gba"))
+                    {
+                        found.push((name, path.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+            Err(_) => {
+                self.ov.status = format!("cannot read dir '{}'", self.rom_dir);
+                return;
+            }
+        }
+        found.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        if found.is_empty() {
+            self.ov.status = format!("no .gba files in '{}'", self.rom_dir);
+            return;
+        }
+        self.ov.screen = overlay::Screen::RomList;
+        self.ov.title = format!("LOAD ROM -- {}", self.rom_dir);
+        self.ov.items = found.iter().map(|(n, _)| n.clone()).collect();
+        self.rom_paths = found.into_iter().map(|(_, p)| p).collect();
+        self.ov.sel = 0;
+        self.ov.scroll = 0;
+        self.ov.footer = "UP/DN move  ENTER load  B/back";
+        self.ov.status.clear();
+    }
+
+    /// Replace the machine in place (Mutex address stays stable -- the audio
+    /// callback pointer keeps working) with an optionally BIOS-booted ROM.
+    fn swap_machine(&mut self, rom_path: &str) -> Result<(), String> {
+        let mut g = self.machine.lock().unwrap();
+        let mut nm = Box::new(Machine::new());
+        if self.ov.bios_on && !self.bios_path.is_empty() && !nm.load_bios(&self.bios_path) {
+            return Err(format!("BIOS load failed: '{}'", self.bios_path));
+        }
+        if !nm.boot(rom_path, &gba_core::machine::SavOpts::default()) {
+            return Err(format!("cannot load ROM '{}'", rom_path));
+        }
+        *g = nm;
+        Ok(())
+    }
+
+    fn apply_loaded(&mut self, rom_path: &str) {
+        self.rom_path = rom_path.to_string();
+        self.rom_name = base_name(rom_path);
+        self.held = 0; // fresh machine has no key state
+        self.frames_run = 0;
+        self.close_menu();
+    }
+
+    fn load_rom_selected(&mut self) {
+        if self.ov.sel >= self.rom_paths.len() {
+            return;
+        }
+        let path = self.rom_paths[self.ov.sel].clone();
+        match self.swap_machine(&path) {
+            Ok(()) => {
+                self.apply_loaded(&path);
+                eprintln!("gui: ROM loaded <- {}", path);
+            }
+            Err(e) => {
+                eprintln!("gui: {}", e);
+                self.ov.status = e;
+            }
+        }
+    }
+
+    fn reload_rom(&mut self) {
+        let path = self.rom_path.clone();
+        match self.swap_machine(&path) {
+            Ok(()) => {
+                self.apply_loaded(&path);
+                eprintln!("gui: ROM reloaded (BIOS {})", if self.ov.bios_on { "on" } else { "off" });
+            }
+            Err(e) => self.ov.status = e,
+        }
+    }
+
+    /// Debugger [D]: write a full core dump via the shared debuglog module.
+    fn dump_debug_log(&mut self) {
+        let path = format!("{}.dbglog", self.rom_name);
+        let rom = self.rom_name.clone();
+        let mut g = self.machine.lock().unwrap();
+        let mut guard = gba_core::debuglog::DebugGuard::new(path.clone(), rom);
+        guard.dump(&mut g, "gui debugger manual dump [D]");
+        drop(guard);
+        drop(g);
+        self.ov.status = format!("dump -> {}", path);
+    }
 }
 
 fn base_name(p: &str) -> String {
@@ -441,7 +757,10 @@ fn usage() {
          \x20 --throttle         throttle to ~59.73 fps in --frames mode\n\
          \x20 --press A,B,UP     hold keys during the run (verification helper)\n\
          \x20 --state PATH       savestate file (default <rom>.gstate)\n\
-         \x20 --inject-key SC,..  push synthetic key events (FFI-path test seam)\n"
+         \x20 --inject-key SC,.. push synthetic key events (FFI-path test seam)\n\
+         \x20 --bios PATH        real GBA BIOS (emibios); menu can toggle+reload\n\
+         \x20 --romdir PATH      ROM-browser directory (default: the ROM\'s dir)\n\
+         \x20 F2 opens the in-window menu: load ROM, BIOS toggle/reload,\n         \x20 debugger (live CPU view, [D] writes a core dump), states, shot.\n"
     );
 }
 
@@ -472,6 +791,8 @@ fn run() {
     let mut throttle = false;
     let mut press_queue: Vec<u16> = Vec::new();
     let mut inject_queue: Vec<u32> = Vec::new();
+    let mut bios_path = String::new();
+    let mut rom_dir = String::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -523,6 +844,10 @@ fn run() {
                     inject_queue.push(sc);
                 }
             }
+        } else if a == "--bios" {
+            bios_path = next!("--bios");
+        } else if a == "--romdir" {
+            rom_dir = next!("--romdir");
         } else if a == "--state" {
             state_path = next!("--state");
         } else if !a.is_empty() && !a.starts_with('-') {
@@ -549,6 +874,10 @@ fn run() {
     let machine_mutex = Mutex::new(Box::new(Machine::new()));
     {
         let mut m = machine_mutex.lock().unwrap();
+        if !bios_path.is_empty() && !m.load_bios(&bios_path) {
+            eprintln!("gui: cannot load BIOS '{}'", bios_path);
+            std::process::exit(1);
+        }
         if !m.boot(&rom_path, &gba_core::machine::SavOpts::default()) {
             eprintln!("gui: cannot load ROM '{}'", rom_path);
             std::process::exit(1);
@@ -626,8 +955,26 @@ fn run() {
         std::process::exit(2);
     }
 
+    let rom_dir = if rom_dir.is_empty() {
+        match rom_path.rfind('/') {
+            Some(i) if i > 0 => rom_path[..i].to_string(),
+            _ => ".".to_string(),
+        }
+    } else {
+        rom_dir
+    };
+    let bios_on = !bios_path.is_empty();
     let mut gui = Gui {
         machine: machine_mutex,
+        ov: {
+            let mut o = overlay::Overlay::new();
+            o.bios_on = bios_on;
+            o
+        },
+        rom_path: rom_path.clone(),
+        rom_dir,
+        rom_paths: Vec::new(),
+        bios_path: bios_path.clone(),
         win,
         ren,
         tex,
@@ -743,6 +1090,16 @@ fn run() {
         }
         if frames_mode && gui.frames_run >= gui.frames_target {
             break;
+        }
+        if gui.ov.is_open() {
+            // Menu open: freeze emulation, draw the overlay. In headless
+            // --frames mode the menu itself IS the verified frame, so stop.
+            gui.present_frame();
+            if frames_mode {
+                break;
+            }
+            unsafe { sdl::SDL_Delay(10) };
+            continue;
         }
         if gui.paused {
             unsafe { sdl::SDL_Delay(10) };
