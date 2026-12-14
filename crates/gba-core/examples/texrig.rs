@@ -63,8 +63,8 @@ fn main() {
             "--csv" => { csv_path = Some(a[i + 1].clone()); i += 2; }
             "--watch" => {
                 let parts: Vec<&str> = a[i + 1].split('-').collect();
-                watch = Some((u32::from_str_radix(parts[0], 16).unwrap(),
-                             u32::from_str_radix(parts[1], 16).unwrap()));
+                let parse_hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16).unwrap();
+                watch = Some((parse_hex(parts[0]), parse_hex(parts[1])));
                 i += 2;
             }
             "--hash" => { do_hash = true; i += 1; }
