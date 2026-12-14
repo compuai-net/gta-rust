@@ -910,11 +910,20 @@ impl Bus {
         self.dma_running |= run_bit;
         self.dma.ch[c].queued = false; // before the copy: re-entrancy guard for drain()
 
-        let n = self.dma.ch[c].transfers(c);
-        let w32 = self.dma.ch[c].word32();
+        // Sound-FIFO DMA (channel 1/2, start timing 3): GBATEK -- word count
+        // and transfer type are ignored, the channel always moves exactly 4
+        // words (16 bytes) to a FIXED destination (FIFO_A/FIFO_B), whatever
+        // CNT_L / dest-control say. Treating it as a normal DMA made games
+        // that leave CNT_L=0 and dest=increment (Zelda Minish Cap,
+        // Castlevania HoD) sweep 0x4000 words from 0x040000A0 across the
+        // whole IO page -- zeroing IE (0x04000200) and freezing the game in
+        // the BIOS IntrWait halt.
+        let fifo = (c == 1 || c == 2) && self.dma.ch[c].timing() == 3;
+        let n = if fifo { 4 } else { self.dma.ch[c].transfers(c) };
+        let w32 = fifo || self.dma.ch[c].word32();
         let step = if w32 { 4u32 } else { 2 };
         let sc = self.dma.ch[c].src_ctrl();
-        let dc = self.dma.ch[c].dest_ctrl();
+        let dc = if fifo { 2 } else { self.dma.ch[c].dest_ctrl() };
         let mut src = self.dma.ch[c].sad;
         let mut dst = self.dma.ch[c].dad;
         let dad0 = self.dma.ch[c].dad;
@@ -1591,13 +1600,13 @@ mod dma_reentrancy_tests {
         // POST-FIX: Kanal laeuft genau einmal, der Write kommt durch.
         b.write32(0x0400_00F0, 0x1234, 0);
 
-        // Der Lauf hat stattgefunden: die 64KB-Überstromung hat DAD1 selbst
-        // mit Transferdatum Ueberschrieben (Unit 8 = 0x5A5A0008 bei dst 0xC0).
-        assert_eq!(b.dma.ch[1].dad, 0x5A5A_0008, "overflow copy reached own DAD reg");
-        // Guard sauber zurueckgesetzt und Kanal tot (corruptiertes CNT_H
-        // hat Enable-Bit 0).
+        // Sound-FIFO-DMA (GBATEK): CNT_L und Dest-Control werden ignoriert,
+        // es gehen genau 4 Words an das FESTE Ziel FIFO_A. Die fruehere
+        // 0x4000-Word-Ueberstromung (die DAD1, IE usw. mit Transferdaten
+        // ueberschrieb) darf nicht mehr passieren.
+        assert_eq!(b.dma.ch[1].dad, 0x0400_00A0, "FIFO DMA must not overrun its own DAD reg");
         assert_eq!(b.dma_running, 0, "re-entrancy guard leaves no residue");
-        assert!(!b.dma.ch[1].enabled(), "channel disabled after corrupted CNT_H");
+        assert!(b.dma.ch[1].enabled(), "repeat FIFO channel stays armed");
     }
 
     /// Ein zweiter Drain-Trigger nach dem ersten Lauf darf den toten Kanal

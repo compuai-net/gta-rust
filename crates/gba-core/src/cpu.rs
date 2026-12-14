@@ -505,7 +505,46 @@ impl Cpu {
         let b7_4 = (w >> 4) & 0xF;
 
         if exec {
-            if b27_24 == 0 && b7_4 == 9 {
+            if (b27_24 == 0 || b27_24 == 1)
+                && (w >> 22) & 1 == 0
+                && (b7_4 == 0xB || b7_4 == 0xD || b7_4 == 0xF)
+            {
+                // ---- halfword / signed single transfer, REGISTER offset ----
+                // bits[27:25]=000, bit22=0, bits[7:4]=1011/1101/1111.
+                // ARMv4T has no shifted register offset for halfword forms.
+                // P=bit24 (0 = post-indexed: these were not decoded at all
+                // before), U=bit23, W=bit21, L=bit20, Rm=[3:0].
+                let p = (w >> 24) & 1 != 0;
+                let u = (w >> 23) & 1 != 0;
+                let wb = (w >> 21) & 1 != 0;
+                let l = (w >> 20) & 1 != 0;
+                let rn_idx = (w >> 16) & 0xF;
+                let rt = (w >> 12) & 0xF;
+                let rn = self.r[rn_idx as usize];
+                let rmv = self.r[(w & 0xF) as usize];
+                let indexed = if u { rn.wrapping_add(rmv) } else { rn.wrapping_sub(rmv) };
+                let mem_addr = if p { indexed } else { rn };
+                if l {
+                    let result = if b7_4 == 0xB {
+                        bus.read16(mem_addr, addr, true) as u32
+                    } else if b7_4 == 0xD {
+                        (bus.read8(mem_addr, addr, true) as i8) as i32 as u32
+                    } else {
+                        (bus.read16(mem_addr, addr, true) as i16) as i32 as u32
+                    };
+                    if rt == 15 {
+                        next = result;
+                    } else {
+                        self.r[rt as usize] = result;
+                    }
+                } else if b7_4 == 0xB {
+                    bus.write16(mem_addr, (self.r[rt as usize] & 0xFFFF) as u16, addr);
+                }
+                if (!p || wb) && !(l && rt == rn_idx) {
+                    self.r[rn_idx as usize] = indexed;
+                }
+                cost = 2;
+            } else if b27_24 == 0 && b7_4 == 9 {
                 // ================= multiply family =================
                 // Field map verified against keystone+capstone (ARMv4T):
                 // Rn=[3:0], Rm=[11:8]. 32-bit MUL/MLA: Rd=[19:16], addend
@@ -643,35 +682,27 @@ impl Cpu {
                 let rn_idx = (w >> 16) & 0xF;
                 let rt = (w >> 12) & 0xF;
                 let rn = self.r[rn_idx as usize];
-                let (offset, mem_addr) = if (w >> 25) & 1 != 0 {
-                    // register offset: Rm=[3:0], shift type=[6:5], amount=[11:7]
+                // Offset: register (bit25=1; Rm=[3:0], shift type=[6:5],
+                // amount=[11:7]) or 12-bit immediate. P/U/W apply to BOTH
+                // forms: the register form used to ignore P (always
+                // pre-indexed) and never wrote back, so post-indexed
+                // `ldr r5, [r7], -r3` / `str r5, [r7], r3, lsl #1` left r7
+                // unchanged -- Zelda Minish Cap's IWRAM sort spun forever on
+                // the intro screen.
+                let offset = if (w >> 25) & 1 != 0 {
                     let rm = w & 0xF;
                     let ty = (w >> 5) & 3;
                     let amt = (w >> 7) & 0x1F;
-                    let (off, _dummy) = barrel_shift(self.r[rm as usize], ty, amt, self.flag_c());
-                    (
-                        off,
-                        if u {
-                            rn.wrapping_add(off)
-                        } else {
-                            rn.wrapping_sub(off)
-                        },
-                    )
+                    imm_shift(self.r[rm as usize], ty, amt, self.flag_c()).0
                 } else {
-                    let off = w & 0xFFF;
-                    (
-                        off,
-                        if p {
-                            if u {
-                                rn.wrapping_add(off)
-                            } else {
-                                rn.wrapping_sub(off)
-                            }
-                        } else {
-                            rn
-                        },
-                    )
+                    w & 0xFFF
                 };
+                let indexed = if u {
+                    rn.wrapping_add(offset)
+                } else {
+                    rn.wrapping_sub(offset)
+                };
+                let mem_addr = if p { indexed } else { rn };
                 let result;
                 if l {
                     result = if b {
@@ -689,17 +720,10 @@ impl Cpu {
                 } else {
                     bus.write32(mem_addr, self.r[rt as usize], addr);
                 }
-                if (w >> 25) & 1 == 0 {
-                    // immediate-offset forms only
-                    if !p {
-                        self.r[rn_idx as usize] = if u {
-                            rn.wrapping_add(offset)
-                        } else {
-                            rn.wrapping_sub(offset)
-                        }; // post: always
-                    } else if wb {
-                        self.r[rn_idx as usize] = mem_addr; // pre: if W
-                    }
+                // Base writeback (post-indexed: always; pre-indexed: if W).
+                // A load into the base register wins over the writeback.
+                if (!p || wb) && !(l && rt == rn_idx) {
+                    self.r[rn_idx as usize] = indexed;
                 }
                 cost = 2;
             } else if ((w >> 25) & 7) == 0
@@ -799,38 +823,6 @@ impl Cpu {
                     }
                     self.r[rd as usize] = loaded;
                     cost = 3;
-                } else if (w >> 22) & 1 == 0 && (b7_4 == 0xB || b7_4 == 0xD || b7_4 == 0xF) {
-                    // ---- halfword / signed single transfer, REGISTER offset ----
-                    // bits[27:24]=0001, bit22=0, bits[7:4]=1011/1101/1111.
-                    // ARMv4T has NO shifted register offset for halfword forms:
-                    // memAddr = U ? Rn+Rm : Rn-Rm, U=bit23, L=bit20, Rm=[3:0].
-                    let u = (w >> 23) & 1 != 0;
-                    let l = (w >> 20) & 1 != 0;
-                    let rn_idx = (w >> 16) & 0xF;
-                    let rt = (w >> 12) & 0xF;
-                    let rm = w & 0xF;
-                    let mem_addr = if u {
-                        self.r[rn_idx as usize].wrapping_add(self.r[rm as usize])
-                    } else {
-                        self.r[rn_idx as usize].wrapping_sub(self.r[rm as usize])
-                    };
-                    if l {
-                        let result = if b7_4 == 0xB {
-                            bus.read16(mem_addr, addr, true) as u32
-                        } else if b7_4 == 0xD {
-                            (bus.read8(mem_addr, addr, true) as i8) as i32 as u32
-                        } else {
-                            (bus.read16(mem_addr, addr, true) as i16) as i32 as u32
-                        };
-                        if rt == 15 {
-                            next = result;
-                        } else {
-                            self.r[rt as usize] = result;
-                        }
-                    } else if b7_4 == 0xB {
-                        bus.write16(mem_addr, (self.r[rt as usize] & 0xFFFF) as u16, addr);
-                    }
-                    cost = 2;
                 } else if ((w >> 24) & 0xF) == 0x1
                     && (w >> 23) & 1 == 0
                     && (w >> 21) & 1 == 0
@@ -962,12 +954,20 @@ impl Cpu {
         if s {
             let n = (result >> 31) & 1 != 0;
             let z = result == 0;
-            if op == 0b1101 || op == 0b1111 {
+            // ARM ARM A5.1: ALL logical opcodes (AND, EOR, TST, TEQ, ORR,
+            // MOV, BIC, MVN) take C from the barrel shifter and keep V; only
+            // the arithmetic ones (SUB..RSC, CMP, CMN) use the ALU carry.
+            // AND/EOR/ORR/BIC previously fell into the arithmetic branch and
+            // kept the stale C -- emibios Div ends with
+            // `eors r1, r0, ip, asr #32; adc r1, r1, #0`, so every Div
+            // returned quotient+1 / remainder+1 (Zelda Minish Cap: wrong m4a
+            // PCM size -> sound buffer clear overran the MPlay jump table
+            // -> null call -> reset into the BIOS after the Capcom logo).
+            let logical = matches!(op, 0b0000 | 0b0001 | 0b1000 | 0b1001 | 0b1100 | 0b1101 | 0b1110 | 0b1111);
+            if logical {
                 self.set_flags(n, z, shifter_carry, self.flag_v());
-            } else if op <= 0b0111 || op >= 0b1010 {
-                self.set_flags(n, z, c_out, v_out);
             } else {
-                self.set_flags(n, z, shifter_carry, self.flag_v());
+                self.set_flags(n, z, c_out, v_out);
             }
         }
         if rd == 15 && !flags_only {
@@ -1043,7 +1043,13 @@ impl Cpu {
             let rd = (hw & 7) as usize;
             let mut val = self.r[rn];
             let mut carry = self.flag_c();
-            if ty == 0 {
+            if ty != 0 {
+                // LSR/ASR #0 encode a shift by 32 (GBATEK THUMB.1, ARM
+                // DecodeImmShift); only LSL #0 is a no-op.
+                let (v, c) = imm_shift(val, ty, imm5, carry);
+                val = v;
+                carry = c;
+            } else if ty == 0 {
                 // LSL
                 if imm5 == 0 {
                     // shift by 0: carry unchanged (gboy lesson)
@@ -1637,16 +1643,20 @@ fn barrel_shift(val: u32, ty: u32, amount: u32, carry_in: bool) -> (u32, bool) {
     }
     match ty {
         0 => {
-            // LSL
-            if a >= 32 {
+            // LSL (ARM ARM A5.1.6: by 32 -> 0, C = Rm[0]; >32 -> C = 0)
+            if a == 32 {
+                (0, val & 1 != 0)
+            } else if a > 32 {
                 (0, false)
             } else {
                 ((val << a), (val >> (32 - a)) & 1 != 0)
             }
         }
         1 => {
-            // LSR
-            if a >= 32 {
+            // LSR (by 32 -> 0, C = Rm[31]; >32 -> C = 0)
+            if a == 32 {
+                (0, val >> 31 != 0)
+            } else if a > 32 {
                 (0, false)
             } else {
                 (val >> a, (val >> (a - 1)) & 1 != 0)
@@ -1676,6 +1686,17 @@ fn barrel_shift(val: u32, ty: u32, amount: u32, carry_in: bool) -> (u32, bool) {
                 (val.rotate_right(n), (val >> (n - 1)) & 1 != 0)
             }
         }
+    }
+}
+
+/// Immediate (imm5) shift, ARM DecodeImmShift (DDI0406C A8.4.3): imm5 = 0
+/// encodes LSR #32 / ASR #32, and ROR #0 is RRX (C into bit31, bit0 out).
+/// Only LSL #0 is a plain no-op that keeps the carry.
+fn imm_shift(val: u32, ty: u32, imm5: u32, carry_in: bool) -> (u32, bool) {
+    match (ty, imm5) {
+        (1, 0) | (2, 0) => barrel_shift(val, ty, 32, carry_in),
+        (3, 0) => (((carry_in as u32) << 31) | (val >> 1), val & 1 != 0),
+        _ => barrel_shift(val, ty, imm5, carry_in),
     }
 }
 
@@ -1796,13 +1817,7 @@ fn operand2(cpu: &Cpu, w: u32, i: bool) -> (u32, bool) {
             // this, emibios's `mov r12, r0, asr #32` sign-mask idiom (encoded
             // imm5=0) decoded as a no-op and corrupted the divide-by-zero path
             // (|Number| computed wrong -> spurious .div_freeze park under --bios).
-            let amt = (w >> 7) & 0x1F;
-            let amt = if amt == 0 && (ty == 1 || ty == 2) {
-                32
-            } else {
-                amt
-            };
-            barrel_shift(rm, ty, amt, cpu.flag_c())
+            imm_shift(rm, ty, (w >> 7) & 0x1F, cpu.flag_c())
         }
     }
 }
@@ -1959,6 +1974,71 @@ mod tests {
         // MVN
         let (r, ..) = data_alu(0b1111, 0, 0xABCD, false);
         assert_eq!(r, !0xABCD);
+    }
+
+    #[test]
+    fn register_offset_post_index_writes_back() {
+        use crate::bus::Bus;
+        let mut bus = Bus::new();
+        let mut cpu = Cpu::new();
+        // ldr r5, [r7], -r3  (0xe6175003) then str r5, [r7], r3, lsl #1
+        // (0xe6875083) -- the Zelda MC IWRAM sort idiom.
+        bus.write32(0x0300_0100, 0xDEAD_BEEF, 0);
+        cpu.r[7] = 0x0300_0100;
+        cpu.r[3] = 0xC;
+        for (i, word) in [0xe617_5003u32, 0xe687_5083].iter().enumerate() {
+            bus.write32(0x0300_0000 + 4 * i as u32, *word, 0);
+        }
+        cpu.thumb = false;
+        cpu.cpsr = 0x1F;
+        cpu.r[15] = 0x0300_0000 + 8;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[5], 0xDEAD_BEEF, "post-index loads from the unmodified base");
+        assert_eq!(cpu.r[7], 0x0300_0100 - 0xC, "post-index LDR writes back Rn - Rm");
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read32(0x0300_00F4, 0, false), 0xDEAD_BEEF);
+        assert_eq!(cpu.r[7], 0x0300_00F4 + 0x18, "post-index STR writes back Rn + (Rm<<1)");
+        // ldrh r0, [r1], r2 (post-indexed register halfword, 0xe09100b2)
+        bus.write16(0x0300_0200, 0x1234, 0);
+        bus.write32(0x0300_0008, 0xe091_00b2, 0);
+        cpu.r[1] = 0x0300_0200;
+        cpu.r[2] = 6;
+        cpu.r[15] = 0x0300_0008 + 8;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0x1234);
+        assert_eq!(cpu.r[1], 0x0300_0206);
+    }
+
+    #[test]
+    fn imm_shift_zero_encodings() {
+        // LSR #0 == LSR #32: result 0, carry = bit31
+        assert_eq!(imm_shift(0x8000_0000, 1, 0, false), (0, true));
+        // ASR #0 == ASR #32: sign mask, carry = bit31
+        assert_eq!(imm_shift(0x8000_0000, 2, 0, false), (0xFFFF_FFFF, true));
+        // ROR #0 == RRX: C into bit31, bit0 out
+        assert_eq!(imm_shift(0x0000_0003, 3, 0, true), (0x8000_0001, true));
+        // LSL #0: no-op, carry kept
+        assert_eq!(imm_shift(0x1234, 0, 0, true), (0x1234, true));
+    }
+
+    #[test]
+    fn logical_s_ops_take_shifter_carry() {
+        // EORS r1, r0, ip, ASR #32 (0xe0301c4c) with ip >= 0: shifter carry
+        // = ip[31] = 0 must CLEAR a previously set C (emibios Div epilogue).
+        for (word, name) in [
+            (0xe0301c4cu32, "EORS"),
+            (0xe0101c4c, "ANDS"),
+            (0xe1901c4c, "ORRS"),
+            (0xe1d01c4c, "BICS"),
+        ] {
+            let mut cpu = Cpu::new();
+            cpu.r[0] = 0x10;
+            cpu.r[12] = 0;
+            cpu.cpsr |= 1 << 29; // C = 1
+            let mut next = 0;
+            cpu.data_processing(word, &mut next);
+            assert!(!cpu.flag_c(), "{name}: C must come from the shifter (0)");
+        }
     }
 
     #[test]

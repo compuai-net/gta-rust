@@ -128,6 +128,20 @@ fn parse_u32(what: &str, s: &str) -> u32 {
 }
 
 fn main() {
+    // Machine (PPU framebuffer, bus/ROM arrays) plus its stack temporaries
+    // overflow the 1 MiB Windows main-thread stack (0xC00000FD), so the CLI
+    // runs on a 16 MiB thread -- same fix as gba-gui. A panic keeps the
+    // default Rust panic exit code (101).
+    let child = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .expect("gba_cli: cannot spawn main thread");
+    if child.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
     let mut have_rom = false;
