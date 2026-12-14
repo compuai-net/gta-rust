@@ -14,6 +14,7 @@
 use std::io::Write;
 use std::time::Instant;
 
+use crate::debuglog::DebugGuard;
 use crate::machine::{Machine, SavOpts, K_FB_H, K_FB_W};
 use crate::ppu::K_FRAME_CYCLES;
 use crate::trace::{classify_mem, TraceInfo, TraceSink};
@@ -42,6 +43,15 @@ pub struct Config {
     /// keys (default). When non-empty the driver runs frame-by-frame so the
     /// script's press/release edges land on frame boundaries.
     pub key_script: String,
+    /// CPU debug guard (debuglog.rs): watch for CPU halt / core errors and
+    /// dump the full state on trigger. Default false = zero overhead.
+    pub guard: bool,
+    /// Guard dump path. Empty (with guard on) = <rom_path>.dbglog.
+    pub guard_path: String,
+    /// Soft-freeze threshold in frames (0 = default 240).
+    pub guard_freeze: u32,
+    /// Spin threshold in same-PC instructions (0 = default 4_000_000).
+    pub guard_spin: u64,
 }
 
 impl Default for Config {
@@ -60,6 +70,10 @@ impl Default for Config {
             bench: false,
             bios_path: String::new(),
             key_script: String::new(),
+            guard: false,
+            guard_path: String::new(),
+            guard_freeze: 0,
+            guard_spin: 0,
         }
     }
 }
@@ -146,8 +160,9 @@ pub fn parse_key_script(spec: &str) -> std::result::Result<Vec<(u64, u16, u64)>,
 }
 
 /// The full run, mirroring C++ `gba_run` step for step. Returns the exit
-/// code (0 ok, 1 ROM load failure, 2 EWRAM self-test mismatch, 3 state I/O)
-/// and fills `res` (the C++ out-parameter).
+/// code (0 ok, 1 ROM load failure, 2 EWRAM self-test mismatch, 3 state I/O,
+/// 4 bad key script, 5 emulator panic -- guard dump written, 6 guard hard
+/// trigger -- dump written) and fills `res` (the C++ out-parameter).
 pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     let mut m = Machine::new();
     if !cfg.bios_path.is_empty() && !m.load_bios(&cfg.bios_path) {
@@ -270,6 +285,33 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
+    // --- CPU debug guard (Config.guard) ---
+    // Wraps the existing GBA_TRACE_INSTR hook (if any) so both coexist, and
+    // is polled once per frame inside the guarded run loop below.
+    let guard_cell: Option<std::rc::Rc<std::cell::RefCell<DebugGuard>>> = if cfg.guard {
+        let path = if cfg.guard_path.is_empty() {
+            format!("{}.dbglog", cfg.rom_path)
+        } else {
+            cfg.guard_path.clone()
+        };
+        let mut g = DebugGuard::new(path, base_name(&cfg.rom_path));
+        g.set_spin_limit(cfg.guard_spin);
+        g.set_freeze_frames(cfg.guard_freeze);
+        let cell = std::rc::Rc::new(std::cell::RefCell::new(g));
+        // Compose: guard first (region/spin checks), then the env trace sink.
+        let mut existing = m.cpu.trace_instr.take();
+        let gcell = cell.clone();
+        m.cpu.trace_instr = Some(Box::new(move |pc, raw, r, cpsr| {
+            gcell.borrow_mut().on_instr(pc, raw, cpsr);
+            if let Some(f) = existing.as_mut() {
+                f(pc, raw, r, cpsr);
+            }
+        }));
+        Some(cell)
+    } else {
+        None
+    };
+
     // --- Step 12: --load-state overrides the BIOS-less reset; --frames then
     // runs that many MORE frames from the restored cycle count ---
     let mut base_cycles: u64 = 0;
@@ -293,7 +335,69 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
         };
     // Step 13: wall-clock timing of the emulation loop.
     let t_start = Instant::now();
-    if cfg.key_script.is_empty() {
+    let mut rc = 0;
+    if let Some(gcell) = guard_cell.clone() {
+        // Guarded run: frame-by-frame so the guard can poll after every
+        // frame; panics inside the loop are caught and dumped (exit 5).
+        let events = if cfg.key_script.is_empty() {
+            Vec::new()
+        } else {
+            match parse_key_script(&cfg.key_script) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return 4;
+                }
+            }
+        };
+        let mut f = base_cycles / K_FRAME_CYCLES;
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut rc = 0;
+            while f * K_FRAME_CYCLES < budget {
+                for &(press_f, mask, release_f) in &events {
+                    if press_f == f {
+                        m.bus.set_key(mask, true);
+                    }
+                    if release_f == f {
+                        m.bus.set_key(mask, false);
+                    }
+                }
+                let end = ((f + 1) * K_FRAME_CYCLES).min(budget);
+                m.run_to_cycle(end, hb_every);
+                f += 1;
+                // Bind first: the if-let temporary would keep the RefMut
+                // alive through the body (-> double-borrow panic).
+                let trigger = gcell.borrow_mut().poll(&mut m);
+                if let Some((hard, reason)) = trigger {
+                    let path = gcell.borrow().out_path().to_string();
+                    gcell.borrow_mut().dump(&mut m, &reason);
+                    if hard {
+                        eprintln!("guard: HARD trigger -- {reason} (see {path})");
+                        rc = 6;
+                        break;
+                    } else {
+                        eprintln!("guard: soft trigger -- {reason} (see {path})");
+                    }
+                }
+            }
+            rc
+        }));
+        match caught {
+            Ok(r) => rc = r,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<non-string panic payload>".to_string());
+                let path = gcell.borrow().out_path().to_string();
+                eprintln!("guard: emulator PANIC: {msg}");
+                gcell.borrow_mut().dump(&mut m, &format!("panic: {msg}"));
+                eprintln!("guard: dump written to {path}");
+                rc = 5;
+            }
+        }
+    } else if cfg.key_script.is_empty() {
         m.run_to_cycle(budget, hb_every);
     } else {
         // Headless input: run frame-by-frame so key press/release edges land
@@ -380,7 +484,7 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     res.cycles = cycles;
     res.frames = res.cycles / K_FRAME_CYCLES;
     res.real_seconds = real_seconds;
-    0
+    rc
 }
 
 /// Convenience wrapper (the C++ out-parameter `res` becomes a returned tuple).

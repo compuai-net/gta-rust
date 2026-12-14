@@ -66,6 +66,11 @@ impl Cpu {
             0x19 => self.svc_sound_bias(bus),
             0x1F => self.svc_midi_key2_freq(bus),
             _ => {
+                // Record for the debug logger (debuglog.rs dumps the log);
+                // still a documented no-op so goldens never change.
+                if self.swi_unimpl.len() < 256 {
+                    self.swi_unimpl.push((self.r[15], num));
+                }
                 if std::env::var_os("GBA_SWI_DEBUG").is_some() {
                     eprintln!("swi UNIMPLEMENTED num={num:#04x}");
                 }

@@ -94,6 +94,10 @@ pub struct Cpu {
     pub vector_base: u32,
 
     pub trace_instr: Option<TraceFn>,
+    /// Unimplemented native-SWI dispatches (r15-at-call, number), capped at
+    /// 256 entries. Consumed by the debug logger (debuglog.rs); never part
+    /// of the savestate blob.
+    pub swi_unimpl: Vec<(u32, u8)>,
 }
 
 impl Default for Cpu {
@@ -121,6 +125,7 @@ impl Cpu {
             intr_wait_mask: 0,
             vector_base: 0,
             trace_instr: None,
+            swi_unimpl: Vec::new(),
         }
     }
 

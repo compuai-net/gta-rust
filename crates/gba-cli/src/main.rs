@@ -41,7 +41,14 @@ fn usage() {
          \x20     --load-state <p>  load machine state from <p> at boot, then run --frames more\n\
          \x20     --bios <path>     real GBA BIOS image (emibios/gba_bios.bin); boot enters at 0x00000000\n\
          \x20     --keys <script>   headless key script frame:key[:hold], comma-separated (a b select start up down left right r l)\n\
-         \x20     --bench           print wall-clock speed vs. real GBA (Step 13 perf)\n"
+         \x20     --bench           print wall-clock speed vs. real GBA (Step 13 perf)\n\
+         \x20 -- Rust-side extensions:\n\
+         \x20     --guard           CPU debug guard: dump full state when the\n\
+         \x20                         processor halts / the core sees an error\n\
+         \x20                         (log: <rom>.dbglog; exit 5=panic, 6=hard trigger)\n\
+         \x20     --guard-log <p>   enable guard with explicit log path\n\
+         \x20     --guard-freeze <N>  soft freeze-watchdog threshold in frames (default 240)\n\
+         \x20     --guard-spin <N>    spin-watchdog threshold in instructions (default 4M)\n"
     );
 }
 
@@ -180,6 +187,17 @@ fn main() {
             cfg.bios_path = need!("--bios");
         } else if a == "--keys" {
             cfg.key_script = need!("--keys");
+        } else if a == "--guard" {
+            cfg.guard = true;
+        } else if a == "--guard-log" {
+            cfg.guard = true;
+            cfg.guard_path = need!("--guard-log");
+        } else if a == "--guard-freeze" {
+            cfg.guard = true;
+            cfg.guard_freeze = parse_u32("--guard-freeze", &need!("--guard-freeze"));
+        } else if a == "--guard-spin" {
+            cfg.guard = true;
+            cfg.guard_spin = parse_u32("--guard-spin", &need!("--guard-spin")) as u64;
         } else {
             eprintln!("error: unknown option '{}'", a);
             usage();
@@ -191,6 +209,9 @@ fn main() {
         eprintln!("error: --rom is required");
         usage();
         std::process::exit(2);
+    }
+    if cfg.guard && cfg.guard_path.is_empty() {
+        cfg.guard_path = format!("{}.dbglog", cfg.rom_path);
     }
 
     let (rc, res) = driver::run(&cfg);
