@@ -119,8 +119,10 @@ Affine-Mathematik) → Next Step.
    Mittlere Priorität (Accuracy, keine Value-Korrektheit).
 3. **Native Timing-Pins**: dokumentierte Limitation; optional Cycle-Padding
    (falsche Accuracy + Perf-Kosten — nicht empfohlen). Niedrige Priorität.
-4. **Zelda weiß** (praexistente Lücke, 1197 B): separat zu untersuchen (nicht
-   durch diese Fixes verursacht; mGBA bootet es).
+4. **Zelda weiß** (praexistente Lücke): **triagiert — siehe §8.** BIOS-Bootlogo
+   rendert korrekt bis ~Frame 260, dann Display aus (`DISPCNT=0`) + rein weiß;
+   BIOS-less-Pfad identisch weiß. Root-Ursache (Spiel-Rendering/Handoff nach dem
+   Logo) bleibt ein separater Accuracy-Strang — Diagnose-Werkzeug `zeldadisp` liegt bei.
 
 ## 7. Beiliegende vorbestehende Änderung (in diesem Commit-Baum)
 
@@ -132,3 +134,44 @@ Corruption. Fix + 4-Golden-Test `arm_single_transfer_register_offset_writeback`
 (Gold: mGBA `decoder-arm.c` Block -7A-/-78-/-7B-/-72-). Diese Änderung ist
 **eigenständig** (nicht Teil der MATH-Fixes) und wurde separat committet;
 Suite bleibt 217/217 grün.
+
+## 8. P4-Triage: „Zelda Minish Cap weiß" (Schritt 4 — untersucht)
+
+### 8.1 Methode
+Neuer Diagnose-Probe `crates/gba-core/examples/zeldadisp.rs`
+(`zeldadisp <rom> <bios> [frames]`): bootet `--bios`, läuft N Frames und dumppt
+`DISPCNT`/`BG0–3CNT` + affine BG2-Register + Palette[0..16] + Framebuffer-Statistik.
+Flankierend Frame-Scan via `gba-cli --rom … --bios … --frames N --png …`.
+
+### 8.2 Befund (Zelda Minish Cap USA, 16 MiB, `GBAZELDA MC`/`BZME`)
+| Frames | PNG | DISPCNT | Inhalt |
+|---|---|---|---|
+| 0 – 260 | 4080 B | `0x0100` | **emibios-BIOS-Bootlogo rendert korrekt** („emibios" + Cart-Title/Code) |
+| 280 – 600 | 1197 B | `0x0000` | Framebuffer rein weiß (38400×`0x7FFF`), Palette nur Einträge [0..1]=weiß, Rest 0 |
+
+- Der **BIOS-Bootlogo wird korrekt gerendert** (sichtbar bis ~Frame 260).
+- Danach schaltet das Display ab (`DISPCNT=0`) und der Framebuffer wird weiß —
+  **Zeldas Titel-Screen rendert nie.** Palette bleibt (nahezu) leer → das Spiel
+  hat den Titel-Screen-Aufbau (Palette/BG) unter `--bios` bis Frame 600 nicht
+  erreicht.
+- **BIOS-less-Pfad identisch weiß** (300f u. 600f je 1197 B) → die Lücke ist
+  generisch für Zelda, **nicht** an den BIOS-Logo-Handoff gebunden.
+- CPU läuft in beiden Pfaden sauber: `exit 0`, **168 538 796 Zyklen** bei 600f
+  (= 600×280 896 + Tail), **kein Hänger/Crash** → reines Rendering-/Boot-Lücke.
+- Referenz: **mGBA bootet dasselbe ROM bis zum Titel** (verifiziert, s.
+  `mgba-probe`). Damit divergiert gta-rust im Zelda-Boot-Pfad.
+
+### 8.3 Einordnung
+- **Präexistent** (A/B gegen `a2ba13d` identisch weiß) — **nicht** durch die
+  MATH-Fixes (Fix A Carry-Routing / Fix B Zero-Div) verursacht.
+- Eingegrenzt auf den Pfad **nach dem BIOS-Logo bzw. beim initialen
+  Display-Enable** von Zelda. Ob BIOS→Spiel-Handoff, ein vom Spiel erwarteter
+  IRQ/DMA/Timer, oder das initiale BG/Palette-Setup die Ursache ist, ist **nicht
+  verifiziert** und gehört in den separaten Strang.
+
+### 8.4 Fortschritt-Schritt (P4)
+MMIO-/Instruktions-Trace ab Frame ~250 (Logo→Weiß-Übergang) **gegen einen
+mGBA-Diff** fahren: bei welchem PC/welchem Register bleibt `DISPCNT=0`?
+Werkzeuge: `zeldadisp` (Register/Palette/FB-Dump) + `gba-cli --trace` +
+Frame-Scan. Bis dahin bleibt „Zelda weiß" als dokumentierte, triagierte Lücke
+stehen (kein Blocker für die MATH-Fixes).
