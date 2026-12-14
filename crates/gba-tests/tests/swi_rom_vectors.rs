@@ -375,7 +375,16 @@ const ROM_VECS: &[(u32, u32)] = &[
 fn retail_div(a: u32, b: u32) -> (u32, u32) {
     let (ai, bi) = (a as i32, b as i32);
     if bi == 0 {
-        // Documented simplification: b == 0 leaves r0/r1 unchanged.
+        // emibios div.s `.div_q01` pins, verified against the SWITESTS ROM
+        // zero[] table (tests/math/swi_div_test.zig) and retail: |Number| <= 1
+        // returns (r0 = sign-applied 1, r1 = Number); |Number| >= 2 hangs
+        // (.div_freeze) -- the BIOS-less bridge leaves r0/r1 unchanged there
+        // (documented deviation, see cpu.rs svc_div). The previous reference
+        // here shared svc_div's old "b == 0 -> unchanged" simplification, which
+        // made this parity test circular and masked the divide-by-zero bug.
+        if ai.unsigned_abs() <= 1 {
+            return (if ai < 0 { 0xFFFF_FFFF } else { 1 }, ai as u32);
+        }
         return (a, b);
     }
     if ai == i32::MIN && bi == -1 {

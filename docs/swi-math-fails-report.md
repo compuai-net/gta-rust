@@ -1,0 +1,134 @@
+# SWITESTS MATH-Fails — Analyse & Fix (Carry-Routing + Divide-by-Zero)
+
+Stand: 2026-12-14 · Suite-ROM: `test_rom.gba` (emibios `rom/main.zig`, SHA256 `16605f8d…512`)
+
+## 0. Auftrag
+
+„Halte den Report fest und evaluire nächste Schritte. Fangen wir mit den
+Math-Fails an." — Klassifikation der MATH-Fails der SWITESTS-Suite, Root-Cause
+der `--bios`-Value-Fails, Fix + Verifikation, Restkategorien + Next Steps.
+
+## 1. Ausgangslage (vor diesem Fix)
+
+| Modus | summary | MATH-Div | MATH-DivArm |
+|-------|---------|----------|-------------|
+| native      | 150/531 |  7/17 | 1/4 |
+| `--bios`    | 135/531 |  7/17 | 0/4 |
+
+Die MATH-Suiten fielen in **zwei klar getrennte Kategorien**:
+
+1. **Value-Bugs** (falsche Register-Inhalte) — nur `Div` (zero-divisor) und,
+   unter `--bios`, zusätzlich der komplette Div-Sweep + Overflow.
+2. **Timing-Pins** (`cyc[…]`, exakte Zykluszahlen) — über alle MATH-Suiten.
+
+## 2. Root-Cause der `--bios`-Value-Fails: Carry-Routing im Data-Processing
+
+### Symptom
+Unter `--bios` (emibios läuft real auf unserer CPU):
+- `Div`-Sweep: **243/361** Cases failed (native: 0).
+- `overflow r0` (INT_MIN/-1): `0x80000001` statt Pin `0x80000000` — **+1**.
+- `zero[]`: `div(0,0)→r0=2,r1=1`, `div(1,0)→r0=2,r1=2` — **+1** für `num∈{0,1}`;
+  `div(-1,0)` korrekt. Signatur: **+1 nur für nicht-negative num**.
+
+### Mechanismus (emibios `src/swi/math/div.s`, Epilog)
+```arm
+eors r1, r0, r12, asr #32   @ Shifter-Carry = Vorzeichen von r12
+adc  r1, r1, #0             @ addiert diesen Carry konditional
+```
+Der Epilog lebt vom **Shifter-Carry** (= Signbit des verschobenen Register(s)).
+Für `num≥0` muss der Carry 0 sein; ein veralteter Carry=1 addiert +1 → exakt die
+beobachtete Signatur.
+
+### Ground Truth (mGBA `src/arm/isa-arm.c`)
+- `_neutralS` (logische Ops **AND/EOR/ORR/BIC/MOV/MVN/TST/TEQ**):
+  `cpsr.c = shifterCarryOut` — der Carry kommt aus dem **Shifter**.
+- `_additionS`/`_subtractionS` (ADD/ADC/SUB/RSB/SBC/RSC/CMP/CMN):
+  `cpsr.c` = ALU-Carry/Borrow.
+- `_shiftASR` immediate=0 (unser `ASR#32`): `shifterCarryOut = ARM_SIGN(rm)`
+  (`gprs` ist `int32_t` → arithmetisch → 0/0xFFFFFFFF). Deckung mit unserem
+  `barrel_shift` (Result **und** Carry) — verifiziert.
+
+### Bug in gta-rust (`cpu.rs` `data_processing`)
+`AND/EOR/ORR/BIC` (op 0,1,12,14) landeten im **ALU-Carry-Zweig**
+(`op <= 0b0111 || op >= 0b1010` → `c_out`). Für logische Ops ist `c_out` =
+`carry_in` (kein arithmetischer Carry) → **veralteter Carry** statt
+Shifter-Carry. `EORS …, asr #32` behielt den falschen Carry.
+
+## 3. Fixes
+
+### Fix A — `cpu.rs` `data_processing`: Carry-Routing nach Anweisungstyp
+Neutral/logische Ops (`0b0000..=0b0001 | 0b1000..=0b1001 | 0b1100..=0b1111`)
+nehmen `shifter_carry`; arithmetische Ops (`SUB..RSC, CMP, CMN`) behalten
+`c_out/v_out`. Regressionstest `eors_shifted_register_takes_shifter_carry`
+(Shifter-Carry für positiv/negativ + ALU-Carry für ADDS unverändert).
+
+### Fix B — `cpu.rs` `svc_div`: Divide-by-Zero-Pins (native Bridge)
+emibios `div.s` `.div_by_zero → .div_q01` (retail-kompatibel):
+`Divisor==0`, `|Number| ≤ 1` → `(r0 = sign-applied 1, r1 = Number, r3 = 1)`;
+`|Number| ≥ 2` → Hang (`.div_freeze`). Wir reproduzieren den Returning-Case
+exakt (Pins aus `tests/math/swi_div_test.zig`); der Hang-Case bleibt
+Registers-unchanged (dokumentierte Deviation — kein Test/Spiel relies auf einen
+Div-by-Zero-Hang; ein Hang der Bridge würde einen debuggbaren Zustand einfrieren).
+Regressionstest `svc_div_divide_by_zero_pins`.
+
+### Test-Referenz korrigiert — `swi_rom_vectors.rs`
+`retail_div` codierte dieselbe *falsche* Vereinfachung (`b==0 → (a,b)`) wie das
+alte `svc_div` → der Paritäts-Test `svc_div_matches_switests_rom_suite` war
+**zirkulär** und hat den Zero-Div-Bug verschleiert. Der Referenz-Zweig jetzt auf
+die verifizierten echten Pins gesetzt (`swi_div_test.zig` / emibios, nicht aus
+`svc_div` abgeleitet).
+
+## 4. Verifikation
+
+| Check | Vorher | Nachher |
+|-------|--------|---------|
+| Workspace-Suite | 213 ok | **217 ok, 0 failed, 0 panicked** |
+| `swisuite` native | 150/531 (Div 7/17) | **156/531 (Div 13/17)** |
+| `swisuite --bios` | 135/531 (Div 7/17, DivArm 0/4) | **142/531 (Div 13/17, DivArm 1/4)** |
+| Castlevania HoD `--bios` 600f | KONAMI-Logo | **KONAMI-Logo ✓** (exit 0, 168537610 cyc) |
+| Zelda Minish Cap `--bios` 600f | weiß (1197 B) | **weiß (1197 B)** — dokumentierte praexistente Lücke, unverändert |
+
+Fix A ist core-CPU; die kommerziellen ROMs (Castlevania rendert, Zelda exit 0 +
+korrekter Frame/Cycle-Budget) sind die Regressions-Kanarien — beide unversehrt.
+
+## 5. Restliche MATH-Fails (Kategorisierung)
+
+### 5.1 Timing-Pins (`cyc[…]`) — beide Modi, per Design nicht fixbar native
+Die Pins messen emibios' fix-zyklische Shift-Loops + Harness-Overhead (z. B.
+`div(0x12345,7)=270`). Die native Bridge ist O(1) (`meas=5`) — Timing-Pins sind
+im Native-Modus **per Design** nicht erreichbar. Unter `--bios` läuft der echte
+Loop, weicht aber um Konstanten (−3…−36, nicht konstant) von den Pins ab
+(Pins likely auf mGBA aufgezeichnet) → Zyklus-Abgleich-Befragung, eigener Strang.
+Betroffen: Div 4, DivArm 3, Sqrt 3, ArcTan 3, ArcTan2 3, BgAffine 1.
+
+### 5.2 `ObjAffineSet` unter `--bios`: 13 Value-Fails (eigener Bug)
+Native 25/26 (1 Fail), aber `--bios` 13/26 — **alle Outputs `meas=0`** (erwartet
+256/181/… ). emibios' ObjAffineSet schreibt unter unserem `--bios`-Pfad keine
+bzw. Null-Outputs. **Präexistent** (unverändert durch Fix A). Separater
+`--bios`-Accuracy-Bug (evtl. weiteres Instruktions-/Flag-Muster in emibios'
+Affine-Mathematik) → Next Step.
+
+## 6. Next Steps (priorisiert)
+
+1. **ObjAffineSet `--bios` Zero-Output** (--bios-only Value-Bug): Instruction-
+   Trace des emibios-ObjAffineSet unter `--bios` vs. mGBA-Diff; vermutlich
+   weiteres Carry-/Flag-Muster Analog zu Fix A. Höchste Priorität (echter
+   Value-Bug, nicht Timing).
+2. **`--bios` Timing-Abgleich**: gemessene `cyc` vs. Pins (−3…−36, nicht
+   konstant) — Harness-Overhead bzw. Zyklus-Abgleich der Shift-Loop prüfen.
+   Mittlere Priorität (Accuracy, keine Value-Korrektheit).
+3. **Native Timing-Pins**: dokumentierte Limitation; optional Cycle-Padding
+   (falsche Accuracy + Perf-Kosten — nicht empfohlen). Niedrige Priorität.
+4. **Zelda weiß** (praexistente Lücke, 1197 B): separat zu untersuchen (nicht
+   durch diese Fixes verursacht; mGBA bootet es).
+
+## 7. Beiliegende vorbestehende Änderung (in diesem Commit-Baum)
+
+`cpu.rs` enthielt beim Arbeitsbeginn eine **uncommitted, bereits grüne** Änderung
+aus dem Opcode-Test-Strang (HEAD `6d96478` „ARM/Thumb Luecken-Cases"):
+Register-Offset-Single-Transfer mit Writeback (`str r0, [r6, r5, lsl #2]!`,
+Bit 21) schrieb previously nicht `Rn` zurück — causa der SWITESTS-State-
+Corruption. Fix + 4-Golden-Test `arm_single_transfer_register_offset_writeback`
+(Gold: mGBA `decoder-arm.c` Block -7A-/-78-/-7B-/-72-). Diese Änderung ist
+**eigenständig** (nicht Teil der MATH-Fixes) und wurde separat committet;
+Suite bleibt 217/217 grün.

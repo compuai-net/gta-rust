@@ -385,7 +385,21 @@ impl Cpu {
         let a = self.r[0] as i32;
         let b = self.r[1] as i32;
         if b == 0 {
-            return; // simplification: retail hangs
+            // emibios div.s `.div_by_zero` -> `.div_q01` (matches retail BIOS):
+            // |Number| <= 1 returns the pinned tuple (r0 = sign-applied 1,
+            // r1 = Number, r3 = 1); |Number| >= 2 hangs (`.div_freeze`). We
+            // reproduce the returning case exactly (the SWITESTS Div zero[]
+            // pins: div(0,0)=(1,0,1), div(1,0)=(1,1,1), div(-1,0)=(-1,-1,1)).
+            // The hanging case is left as registers-unchanged -- a documented
+            // deviation: no test or game relies on a divide-by-zero hang, and
+            // hanging the BIOS-less bridge would turn a debuggable state into
+            // a frozen emulator.
+            if a.unsigned_abs() <= 1 {
+                self.r[0] = if a < 0 { 0xFFFF_FFFF } else { 1 };
+                self.r[1] = a as u32;
+                self.r[3] = 1;
+            }
+            return;
         }
         let (q, rem) = if a == i32::MIN && b == -1 {
             (i32::MIN, 0) // overflow wrap
@@ -968,12 +982,23 @@ impl Cpu {
         if s {
             let n = (result >> 31) & 1 != 0;
             let z = result == 0;
-            if op == 0b1101 || op == 0b1111 {
+            // mGBA isa-arm.c routes the carry flag by instruction class:
+            // neutral/logical ops (AND, EOR, ORR, BIC, MVN, TST, TEQ) take C from
+            // the shifter carry (_neutralS: cpsr.c = shifterCarryOut), while
+            // arithmetic ops (SUB, RSB, ADD, ADC, SBC, RSC, CMP, CMN) take C/V
+            // from the ALU. The previous code sent AND/EOR/ORR/BIC to the ALU
+            // branch, so an EORS with a shifted register operand kept the stale
+            // carry_in instead of the shifter's carry. That corrupted emibios's
+            // divide-by-zero epilogue (`eors rX, rY, rZ, asr #32` + `adc`), the
+            // root cause of the --bios Div/DivArm/Sqrt/ArcTan math failures.
+            let neutral = matches!(
+                op,
+                0b0000..=0b0001 | 0b1000..=0b1001 | 0b1100..=0b1111
+            );
+            if neutral {
                 self.set_flags(n, z, shifter_carry, self.flag_v());
-            } else if op <= 0b0111 || op >= 0b1010 {
-                self.set_flags(n, z, c_out, v_out);
             } else {
-                self.set_flags(n, z, shifter_carry, self.flag_v());
+                self.set_flags(n, z, c_out, v_out);
             }
         }
         if rd == 15 && !flags_only {
@@ -2008,6 +2033,79 @@ mod tests {
         let (op2, carry) = operand2(&cpu, 0xe1a0c000, false);
         assert_eq!(op2, 0xABCD, "LSL #0 stays a no-op");
         assert!(carry, "LSL #0 preserves carry");
+    }
+
+    #[test]
+    fn eors_shifted_register_takes_shifter_carry() {
+        // mGBA isa-arm.c _neutralS: logical S-ops (AND/EOR/ORR/BIC/MVN/TST/TEQ)
+        // take C from the shifter carry, NOT the stale ALU carry_in. emibios's
+        // divide-by-zero epilogue `eors r1, r0, r12, asr #32` + `adc r1, r1, #0`
+        // relies on this; the old carry routing kept carry_in and produced
+        // off-by-one quotients under --bios (Div sweep 243/361, zero/overflow +1).
+        // EORS r1, r0, r2, ASR #32  (cond=AL, op=EOR, S=1, Rn=0, Rd=1, Rm=2, ASR imm5=0)
+        let w = 0xE030_1042u32;
+        let mut next = 0u32;
+
+        // Negative r2 (sign=1): shifter carry must be 1 even though C started 0.
+        let mut cpu = Cpu::new();
+        cpu.set_flags(false, false, false, false); // C = 0
+        cpu.r[0] = 0;
+        cpu.r[2] = 0x8000_0000; // sign bit set
+        let _ = cpu.data_processing(w, &mut next);
+        assert!(
+            cpu.flag_c(),
+            "EORS with ASR#32 of a negative must set C from the shifter (sign bit)"
+        );
+
+        // Positive r2 (sign=0): shifter carry must be 0 even though C started 1.
+        let mut cpu = Cpu::new();
+        cpu.set_flags(false, false, true, false); // C = 1 (stale)
+        cpu.r[0] = 0;
+        cpu.r[2] = 0x4000_0000; // sign bit clear
+        let _ = cpu.data_processing(w, &mut next);
+        assert!(
+            !cpu.flag_c(),
+            "EORS with ASR#32 of a positive must clear C (shifter carry), not keep the stale 1"
+        );
+
+        // Arithmetic ops must still take C from the ALU: ADDS r1, r0, r2 (op=ADD)
+        // with a carry-out. Encoding ADDS r1, r0, r2 = 0xE0901002.
+        let mut cpu = Cpu::new();
+        cpu.set_flags(false, false, false, false);
+        cpu.r[0] = 0xFFFF_FFFF;
+        cpu.r[2] = 1; // 0xFFFFFFFF + 1 = 0x00000000, carry-out = 1
+        let addw = 0xE090_1002u32; // ADDS r1, r0, r2
+        let _ = cpu.data_processing(addw, &mut next);
+        assert!(cpu.flag_c(), "ADDS carry-out must still come from the ALU");
+    }
+
+    #[test]
+    fn svc_div_divide_by_zero_pins() {
+        // emibios div.s `.div_q01` pins (retail-compatible): Divisor == 0 with
+        // |Number| <= 1 returns (r0 = sign-applied 1, r1 = Number, r3 = 1).
+        // SWITESTS Div zero[]: div(0,0)=(1,0,1), div(1,0)=(1,1,1), div(-1,0)=(-1,-1,1).
+        let cases: [(i32, u32, u32, u32); 3] = [
+            (0, 1, 0, 1),
+            (1, 1, 1, 1),
+            (-1, 0xFFFF_FFFF, 0xFFFF_FFFF, 1),
+        ];
+        for (num, er0, er1, er3) in cases {
+            let mut cpu = Cpu::new();
+            cpu.r[0] = num as u32;
+            cpu.r[1] = 0; // divisor = 0
+            cpu.svc_div();
+            assert_eq!(cpu.r[0], er0, "div({num},0) r0");
+            assert_eq!(cpu.r[1], er1, "div({num},0) r1");
+            assert_eq!(cpu.r[3], er3, "div({num},0) r3");
+        }
+        // |Number| >= 2 with Divisor == 0: documented deviation (registers
+        // unchanged; retail would hang). Must not panic and must not corrupt.
+        let mut cpu = Cpu::new();
+        cpu.r[0] = 5;
+        cpu.r[1] = 0;
+        cpu.r[3] = 0xDEAD_BEEF;
+        cpu.svc_div();
+        assert_eq!(cpu.r[3], 0xDEAD_BEEF, "|Number|>=2 leaves registers unchanged");
     }
     // ---- THUMB ADR / ADD Rd,SP (Zelda Minish Cap runaway root cause) ----
 
