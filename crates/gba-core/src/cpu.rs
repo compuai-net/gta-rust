@@ -700,6 +700,12 @@ impl Cpu {
                     } else if wb {
                         self.r[rn_idx as usize] = mem_addr; // pre: if W
                     }
+                } else if wb {
+                    // register-offset form with W (bit 21): Rn := accessed address.
+                    // Gold: mGBA decoder-arm.c block -7A- (STR,P,U,W) decodes as
+                    // PRE_INCREMENT|WRITEBACK; emibios test_rom addCase() relies on
+                    // `str r0, [r6, r5, lsl #2]!` writing back before strb/stmib via r6.
+                    self.r[rn_idx as usize] = mem_addr;
                 }
                 cost = 2;
             } else if ((w >> 25) & 7) == 0
@@ -2301,6 +2307,70 @@ mod tests {
         assert_eq!(cost, 2);
         assert!(cpu.thumb);
         assert_eq!(cpu.r[15], 0x0800_4004 + 8);
+    }
+
+    #[test]
+    fn arm_single_transfer_register_offset_writeback() {
+        // ARMv4T single transfer, register offset with W (bit 21): Rn := accessed
+        // address. Gold: mGBA decoder-arm.c block -7A- (STR,P,U,W) decodes as
+        // PRE_INCREMENT|WRITEBACK (isa: NAMEPUW). The emibios test_rom addCase()
+        // sequence `str r0, [r6, r5, lsl #2]!` + `strb r0, [r6, #0x10]` +
+        // `stmib r6!, {r1,r2,r3}` relies on this writeback; before the fix Rn
+        // kept its base value and every case record overwrote record 0 (the
+        // SWITESTS state corruption seen in test_rom.gba runs).
+        //
+        // Golden 1 -- the exact test_rom word: STR r0, [r6, r5, LSL #2]!
+        // (0xE7A60105, block -7A-). r6 = base, r5 = 3 -> addr = base + 12.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE7A6_0105, 0);
+        cpu.r[15] = 0x0800_0000 + 8; // step_arm: addr = r[15] - 8
+        cpu.r[6] = 0x0200_0000;
+        cpu.r[5] = 3;
+        cpu.r[0] = 0x1234_5678;
+        let cost = cpu.step_arm(&mut bus);
+        assert_eq!(cost, 2);
+        assert_eq!(bus.read32(0x0200_000C, 0, false), 0x1234_5678, "store at r6 + (r5<<2)");
+        assert_eq!(cpu.r[6], 0x0200_000C, "writeback: Rn := accessed address");
+
+        // Golden 2 -- same form without W (0xE7860105, block -78-): store lands,
+        // Rn unchanged. Distinguishes the fix from a blanket writeback.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE786_0105, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[6] = 0x0200_0000;
+        cpu.r[5] = 3;
+        cpu.r[0] = 0xAAAA_BBBB;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read32(0x0200_000C, 0, false), 0xAAAA_BBBB);
+        assert_eq!(cpu.r[6], 0x0200_0000, "W=0: Rn unchanged");
+
+        // Golden 3 -- load form: LDR r0, [r6, r5, LSL #2]! (0xE7B60105, block
+        // -7B-): value loaded, Rn written back.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE7B6_0105, 0);
+        bus.write32(0x0200_0010, 0xCAFE_F00D, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[6] = 0x0200_0000;
+        cpu.r[5] = 4;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0xCAFE_F00D, "load from r6 + (r5<<2)");
+        assert_eq!(cpu.r[6], 0x0200_0010, "writeback: Rn := accessed address");
+
+        // Golden 4 -- U=0 subtract + W (0xE7260105, block -72-): addr = r6 - (r5<<2).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE726_0105, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[6] = 0x0200_0040;
+        cpu.r[5] = 4;
+        cpu.r[0] = 0x7777_7777;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read32(0x0200_0030, 0, false), 0x7777_7777, "store at r6 - (r5<<2)");
+        assert_eq!(cpu.r[6], 0x0200_0030, "writeback: Rn := accessed address");
     }
 
 }
