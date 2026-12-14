@@ -17,7 +17,7 @@
 //! like the original SWI #6 (Div) bridge.
 
 use crate::bus::MemBus;
-use crate::cpu::Cpu;
+use crate::cpu::{Cpu, MODE_IRQ, MODE_SVC, MODE_USR};
 
 /// Source-region guard mask (GBATEK / emibios `SRC_REGION_MASK`): a source
 /// address with no bit set here lies in the BIOS region, so copy/fill and
@@ -42,6 +42,10 @@ impl Cpu {
             );
         }
         match num {
+            0x00 => self.svc_soft_reset(bus),
+            0x01 => self.svc_register_ram_reset(bus),
+            0x02 => self.svc_halt(bus),
+            0x03 => self.svc_stop(bus),
             0x04 => self.svc_intr_wait(bus, false),
             0x05 => self.svc_intr_wait(bus, true),
             0x06 => self.svc_div(),
@@ -79,6 +83,180 @@ impl Cpu {
     }
 
     // ------------------------------------------------------------------
+    // SWI 0x00 -- SoftReset, 0x01 -- RegisterRamReset, 0x02 -- Halt,
+    // SWI 0x03 -- Stop
+    //
+    // Effect-exact ports of emibios `swi/system/soft_reset.s`,
+    // `swi/memory/register_ram_reset.s`, `swi/power/halt.s` and
+    // `swi/power/stop.s`. emibios's cycle padding (TPAD/t_pad4, guard_pad)
+    // is deliberately NOT replicated: the native bridge services are not
+    // cycle-pinned to retail (same policy as every other service here);
+    // register/memory effects and write order are 1:1.
+    // ------------------------------------------------------------------
+    /// SWI 0x01 -- RegisterRamReset (emibios `register_ram_reset.s`).
+    ///
+    /// `r0` = reset flags: bit0 EWRAM, bit1 IWRAM, bit2 Palette, bit3 VRAM,
+    /// bit4 OAM, bit5 SIO, bit6 Sound, bit7 other IO. Clear order: other IO,
+    /// sound, SIO, EWRAM, Palette, VRAM, OAM, then IWRAM last (its top 0x200
+    /// bytes survive -- they hold the live BIOS stack). DISPCNT is forced to
+    /// 0x80 (blank) at entry, re-blanked after the other-IO clear, and
+    /// blanked again unconditionally at the end.
+    pub fn svc_register_ram_reset<B: MemBus>(&mut self, bus: &mut B) {
+        let flags = self.r[0];
+        let pc = self.r[15];
+        // Entry preamble (every flag set): DISPCNT = 0x80 forced blank,
+        // 0x04000114 = 0x8000, SIOCNT byte = 7.
+        bus.write16(0x0400_0000, 0x0080, pc);
+        bus.write16(0x0400_0114, 0x8000, pc);
+        bus.write8(0x0400_0120, 7, pc);
+        // ---- other IO (bit 7) ----
+        if flags & 0x80 != 0 {
+            Self::ram_reset_fill(bus, 0x0400_0000, 0x18, pc); // IO 0x00..0x5F = 0
+            bus.write16(0x0400_0000, 0x0080, pc); // DISPCNT = 0x80 once more
+            // IE = 0. IF (0x04000202) is write-1-to-clear: emibios's zero
+            // word write over 0x04000200 covers IE+IF, but a 0 write to a W1C
+            // register is a no-op -- mirrored exactly.
+            bus.write16(0x0400_0200, 0, pc);
+            bus.write16(0x0400_0202, 0, pc);
+            bus.write16(0x0400_0204, 0, pc); // WAITCNT = 0 (slow ROM waits)
+            bus.write16(0x0400_0208, 0, pc); // IME = 0
+            // BG2/BG3 window bases = 0x0100 (identity scale).
+            bus.write16(0x0400_0020, 0x0100, pc);
+            bus.write16(0x0400_0026, 0x0100, pc);
+            bus.write16(0x0400_0030, 0x0100, pc);
+            bus.write16(0x0400_0036, 0x0100, pc);
+            // DMA/timer block 0x040000B0..0x0400010F = 0 (Timer0 disable).
+            Self::ram_reset_fill(bus, 0x0400_00B0, 0x18, pc);
+        }
+        // ---- sound (bit 6) ----
+        if flags & 0x40 != 0 {
+            Self::ram_reset_fill(bus, 0x0400_0060, 0x08, pc); // 0x04000060..0x7F = 0
+            bus.write16(0x0400_0080, 0, pc); // SOUNDCNT_L = 0
+            bus.write16(0x0400_0082, 0x000E, pc); // SOUNDCNT_H = 0x000E
+            bus.write16(0x0400_0084, 0, pc); // SOUNDCNT_X = 0
+            bus.write16(0x0400_0084, 0x0080, pc); // SOUNDCNT_X = 0x80: on, wave writable
+            // Zero Wave RAM bank 0 (0x04000090..0x9F) via SOUND3CNT_L = 0 ...
+            bus.write16(0x0400_0070, 0, pc);
+            for off in (0x0400_0090u32..=0x0400_009Eu32).step_by(2) {
+                bus.write16(off, 0, pc);
+            }
+            // ... then bank 1 (SOUND3CNT_L = 0x40).
+            bus.write16(0x0400_0070, 0x40, pc);
+            for off in (0x0400_0090u32..=0x0400_009Eu32).step_by(2) {
+                bus.write16(off, 0, pc);
+            }
+            // SOUNDBIAS: clear the amplitude-cycle bits, keep the level.
+            let bias = bus.read16(0x0400_0088, pc, false);
+            bus.write16(0x0400_0088, bias & 0x03FF, pc);
+            bus.write16(0x0400_0070, 0x70, pc); // SOUND3CNT_L = 0x70
+            bus.write16(0x0400_0084, 0, pc); // SOUNDCNT_X: sound enable off
+            bus.write32(0x0400_00A0, 0, pc); // FIFO A = 0
+            bus.write32(0x0400_00A4, 0, pc);
+        }
+        // ---- SIO (bit 5) ----
+        if flags & 0x20 != 0 {
+            for a in (0x0400_0120u32..0x0400_0130u32).step_by(4) {
+                bus.write32(a, 0, pc); // SIOCNT block = 0 in the caller's mode
+            }
+            bus.write32(0x0400_0130, 0, pc);
+            bus.write32(0x0400_0134, 0x8000, pc); // RCNT = 0x8000 (general-purpose)
+            bus.write32(0x0400_0138, 0, pc);
+            bus.write32(0x0400_013C, 0, pc);
+            Self::ram_reset_fill(bus, 0x0400_0140, 0x18, pc); // JOYCNT 0x04000140..0x19F = 0
+            bus.write16(0x0400_0114, 0, pc);
+        }
+        // ---- EWRAM (bit 0; CpuFastSet rounds 0xFFFF up to 0x10000 words) ----
+        if flags & 0x01 != 0 {
+            Self::ram_reset_fill(bus, 0x0200_0000, 0xFFFF, pc);
+        }
+        // ---- Palette (bit 2) ----
+        if flags & 0x04 != 0 {
+            Self::ram_reset_fill(bus, 0x0500_0000, 0x100, pc);
+        }
+        // ---- VRAM (bit 3) ----
+        if flags & 0x08 != 0 {
+            Self::ram_reset_fill(bus, 0x0600_0000, 0x6000, pc);
+        }
+        // ---- OAM (bit 4) ----
+        if flags & 0x10 != 0 {
+            Self::ram_reset_fill(bus, 0x0700_0000, 0x100, pc);
+        }
+        // ---- IWRAM (bit 1, last; the top 0x200 bytes survive) ----
+        if flags & 0x02 != 0 {
+            Self::ram_reset_fill(bus, 0x0300_0000, 0x1F80, pc);
+        }
+        // Final: DISPCNT = 0x80 once more (unconditional -- stays blank).
+        bus.write16(0x0400_0000, 0x0080, pc);
+    }
+
+    /// Zero-fill `count_words` 32-bit words at `dst` through the bus, with
+    /// the same 8-word-block round-up emibios's CpuFastSet fill applies (its
+    /// fill source is a zero word on the emibios stack; the effect is
+    /// dst = 0). Word writes match the CpuFastSet path the --bios run takes.
+    fn ram_reset_fill<B: MemBus>(bus: &mut B, dst: u32, count_words: u32, pc: u32) {
+        let blocks = count_words.wrapping_add(7) / 8;
+        let total_words = blocks.wrapping_mul(8);
+        for i in 0..total_words {
+            bus.write32(dst.wrapping_add(i.wrapping_mul(4)), 0, pc);
+        }
+    }
+
+    /// SWI 0x02 -- Halt (emibios `halt.s`): HALTCNT (0x04000301) = 0. The
+    /// bus latches a halt request on any HALTCNT write with bit0 = 0; the
+    /// CPU parks at the next boundary and wakes on (IE & IF) != 0 -- the
+    /// existing HALT machinery ("halt until an enabled interrupt fires").
+    pub fn svc_halt<B: MemBus>(&mut self, bus: &mut B) {
+        bus.write8(0x0400_0301, 0, self.r[15]);
+    }
+
+    /// SWI 0x03 -- Stop (emibios `stop.s`): HALTCNT = 0x80 (low-power stop).
+    /// bit0 = 0 latches the same halt request, so the CPU parks and wakes on
+    /// (IE & IF) != 0. DEVIATION (documented): real stop mode wakes only on
+    /// keypad/serial interrupts; no ROM in the test set calls Stop, and the
+    /// bridge reuses the HALT wake rule instead of modelling oscillator stop.
+    pub fn svc_stop<B: MemBus>(&mut self, bus: &mut B) {
+        bus.write8(0x0400_0301, 0x80, self.r[15]);
+    }
+
+    /// SWI 0x00 -- SoftReset (emibios `soft_reset.s`): never returns. The
+    /// entrypoint comes from the flag byte at 0x03007FFA (read via the IWRAM
+    /// mirror 0x03FFFFFA, as emibios does): 0 -> ROM (0x08000000), any other
+    /// value -> RAM (0x02000000). Resets the SVC/IRQ/SYS stacks, clears
+    /// lr/SPSR of SVC+IRQ, clears the protected top 0x200 bytes of IWRAM,
+    /// zeroes r0-r12 and jumps to the entrypoint in ARM state. Final mode:
+    /// SYS (our MODE_USR slot 0, same bank as emibios 0x1F), I = 0 (emibios
+    /// `msr cpsr_cf` lands with the IRQ mask clear).
+    pub fn svc_soft_reset<B: MemBus>(&mut self, bus: &mut B) {
+        let flag = bus.read8(0x03FF_FFFA, self.r[15], false);
+        let entry: u32 = if flag == 0 { 0x0800_0000 } else { 0x0200_0000 };
+        // reset_modes: switch to SYS (banks the outgoing r13/r14), then reset
+        // the SVC/IRQ/SYS stack banks. (emibios's SYS block leaves lr_sys
+        // alone; switch_mode already loaded the banked value.)
+        self.switch_mode(MODE_USR);
+        self.sp_bank[Cpu::bank_idx(MODE_SVC)] = 0x0300_7FE0;
+        self.r14_bank[Cpu::bank_idx(MODE_SVC)] = 0;
+        self.spsr_bank[Cpu::bank_idx(MODE_SVC)] = 0;
+        self.sp_bank[Cpu::bank_idx(MODE_IRQ)] = 0x0300_7FA0;
+        self.r14_bank[Cpu::bank_idx(MODE_IRQ)] = 0;
+        self.spsr_bank[Cpu::bank_idx(MODE_IRQ)] = 0;
+        self.sp_bank[Cpu::bank_idx(MODE_USR)] = 0x0300_7F00;
+        self.r[13] = 0x0300_7F00; // current SP = SYS stack
+        self.cpsr &= !(1 << 7); // I = 0 (emibios msr cpsr_cf keeps flags)
+        // Clear IWRAM 0x03007E00..0x03007FFF (the protected 0x200 bytes).
+        for a in (0x0300_7E00u32..0x0300_8000u32).step_by(4) {
+            bus.write32(a, 0, self.r[15]);
+        }
+        // Zero r0-r12 (emibios loads them from the just-cleared region).
+        for i in 0..13 {
+            self.r[i] = 0;
+        }
+        // Jump to the entrypoint in ARM state (both entrypoints are even).
+        self.thumb = false;
+        self.cpsr &= !(1 << 24);
+        self.r[15] = entry.wrapping_add(8); // fetch resumes at `entry`
+    }
+
+    // ------------------------------------------------------------------
     // SWI 0x04 -- IntrWait / SWI 0x05 -- VBlankIntrWait
     // ------------------------------------------------------------------
     /// emibios `intr_wait.s` contract (mirrors the retail BIOS):
@@ -95,6 +273,12 @@ impl Cpu {
         let mask: u16 = if vblank { 1 } else { self.r[1] as u16 };
         let word = self.intr_flag_word;
         let matched = mask & word;
+        if std::env::var_os("GBA_IWAIT_DEBUG").is_some() {
+            eprintln!(
+                "[iwait] svc_intr_wait vblank={vblank} r0={:08x} mask={:04x} word={:04x} matched={:04x}",
+                self.r[0], mask, word, matched
+            );
+        }
         // emibios r0 == 0 path (.intr_wait_check0): return immediately if a
         // waited flag is already set (acked on the way out). emibios leaves
         // IME = 1 on this exit (strb r4 before the beq), so mirror that.
@@ -1154,3 +1338,225 @@ pub const SINE_LUT: [i16; 256] = [
     -6639, -6269, -5896, -5519, -5139, -4756, -4369, -3980, -3589, -3196, -2801, -2404, -2005,
     -1605, -1205, -803, -402,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Minimal byte-addressed bus for service unit tests (little-endian,
+    /// no W1C modelling -- a 0 write to IF just stores 0, matching what the
+    /// service observes).
+    struct TestBus {
+        mem: BTreeMap<u32, u8>,
+        halt: bool,
+    }
+    impl TestBus {
+        fn new() -> Self {
+            Self { mem: BTreeMap::new(), halt: false }
+        }
+        fn put16(&mut self, addr: u32, v: u16) {
+            self.write8(addr, v as u8, 0);
+            self.write8(addr + 1, (v >> 8) as u8, 0);
+        }
+        fn put32(&mut self, addr: u32, v: u32) {
+            for i in 0..4 {
+                self.mem.insert(addr + i, (v >> (8 * i)) as u8);
+            }
+        }
+        fn get16(&self, addr: u32) -> u16 {
+            let lo = self.mem.get(&addr).copied().unwrap_or(0);
+            let hi = self.mem.get(&(addr + 1)).copied().unwrap_or(0);
+            (lo as u16) | ((hi as u16) << 8)
+        }
+        fn get32(&self, addr: u32) -> u32 {
+            let mut v = 0u32;
+            for i in 0..4 {
+                v |= (self.mem.get(&(addr + i)).copied().unwrap_or(0) as u32) << (8 * i);
+            }
+            v
+        }
+        fn prefill_area(&mut self, addr: u32, n_words: u32) {
+            for i in 0..n_words {
+                self.put32(addr + 4 * i, 0xDEAD_BEEF);
+            }
+        }
+        fn area_is_zero(&self, addr: u32, n_words: u32) -> bool {
+            (0..n_words).all(|i| self.get32(addr + 4 * i) == 0)
+        }
+    }
+    impl MemBus for TestBus {
+        fn read32(&mut self, addr: u32, _pc: u32, _trace: bool) -> u32 {
+            self.get32(addr)
+        }
+        fn read16(&mut self, addr: u32, _pc: u32, _trace: bool) -> u16 {
+            self.get16(addr)
+        }
+        fn read8(&mut self, addr: u32, _pc: u32, _trace: bool) -> u8 {
+            self.mem.get(&addr).copied().unwrap_or(0)
+        }
+        fn write32(&mut self, addr: u32, val: u32, _pc: u32) {
+            self.put32(addr, val);
+        }
+        fn write16(&mut self, addr: u32, val: u16, _pc: u32) {
+            self.put16(addr, val);
+        }
+        fn write8(&mut self, addr: u32, val: u8, _pc: u32) {
+            self.mem.insert(addr, val);
+        }
+        fn raise_irq(&mut self, _mask: u16) {}
+        fn consume_halt(&mut self) -> bool {
+            std::mem::replace(&mut self.halt, false)
+        }
+    }
+
+    fn cpu_with_r0(r0: u32) -> Cpu {
+        let mut cpu = Cpu::new();
+        cpu.r[0] = r0;
+        cpu.r[15] = 0x0800_0000;
+        cpu
+    }
+
+    #[test]
+    fn register_ram_reset_ff_clears_everything() {
+        let mut bus = TestBus::new();
+        bus.prefill_area(0x0200_0000, 0x10000); // EWRAM
+        bus.prefill_area(0x0500_0000, 0x100); // Palette
+        bus.prefill_area(0x0600_0000, 0x6000); // VRAM
+        bus.prefill_area(0x0700_0000, 0x100); // OAM
+        bus.prefill_area(0x0300_0000, 0x2000); // IWRAM (incl. protected top)
+        bus.put16(0x0400_0200, 0x1234); // IE
+        bus.put16(0x0400_0208, 0x0080 | 0x1234); // IME
+        bus.put16(0x0400_0088, 0xABCD); // SOUNDBIAS
+        let mut cpu = cpu_with_r0(0xFF);
+        cpu.svc_register_ram_reset(&mut bus);
+
+        // RAM cleared.
+        assert!(bus.area_is_zero(0x0200_0000, 0x10000), "EWRAM not cleared");
+        assert!(bus.area_is_zero(0x0500_0000, 0x100), "Palette not cleared");
+        assert!(bus.area_is_zero(0x0600_0000, 0x6000), "VRAM not cleared");
+        assert!(bus.area_is_zero(0x0700_0000, 0x100), "OAM not cleared");
+        assert!(bus.area_is_zero(0x0300_0000, 0x1F80), "IWRAM not cleared");
+        // Protected top 0x200 bytes of IWRAM survive.
+        assert_eq!(bus.get32(0x0300_7E00), 0xDEAD_BEEF, "IWRAM top must survive");
+        // IO: DISPCNT blank, IE/IME/WAITCNT zero, BG window identity.
+        assert_eq!(bus.get16(0x0400_0000), 0x0080, "DISPCNT must end blanked");
+        assert_eq!(bus.get16(0x0400_0200), 0, "IE must be cleared");
+        assert_eq!(bus.get16(0x0400_0208), 0, "IME must be cleared");
+        assert_eq!(bus.get16(0x0400_0204), 0, "WAITCNT must be cleared");
+        assert_eq!(bus.get16(0x0400_0020), 0x0100, "BG2 window base");
+        assert_eq!(bus.get16(0x0400_0036), 0x0100, "BG3 window base");
+        assert!(bus.area_is_zero(0x0400_00B0, 0x18), "DMA/timer block not cleared");
+        // Sound final state: L=0, H=0x000E, X=0 (off), SOUND3CNT_L=0x70.
+        assert_eq!(bus.get16(0x0400_0080), 0, "SOUNDCNT_L");
+        assert_eq!(bus.get16(0x0400_0082), 0x000E, "SOUNDCNT_H");
+        assert_eq!(bus.get16(0x0400_0084), 0, "SOUNDCNT_X must end off");
+        assert_eq!(bus.get16(0x0400_0070), 0x70, "SOUND3CNT_L");
+        // SOUNDBIAS kept level bits, cleared amplitude-cycle bits.
+        assert_eq!(bus.get16(0x0400_0088), 0xABCD & 0x03FF, "SOUNDBIAS RMW");
+        // Wave RAM + FIFOs zero.
+        for a in (0x0400_0090u32..=0x0400_009Eu32).step_by(2) {
+            assert_eq!(bus.get16(a), 0, "wave RAM word");
+        }
+        assert_eq!(bus.get32(0x0400_00A0), 0, "FIFO A");
+        assert_eq!(bus.get32(0x0400_00A4), 0, "FIFO B");
+        // SIO: RCNT = 0x8000, joystick block cleared.
+        assert_eq!(bus.get32(0x0400_0134), 0x8000, "RCNT");
+        assert!(bus.area_is_zero(0x0400_0140, 6), "JOYCNT block");
+    }
+
+    #[test]
+    fn register_ram_reset_selective_clears_only_flagged_regions() {
+        let mut bus = TestBus::new();
+        bus.prefill_area(0x0200_0000, 0x10000); // EWRAM (flag bit 0)
+        bus.prefill_area(0x0300_0000, 0x2000); // IWRAM (flag bit 1)
+        bus.prefill_area(0x0500_0000, 0x100); // Palette -- NOT flagged
+        bus.prefill_area(0x0600_0000, 0x6000); // VRAM -- NOT flagged
+        bus.put16(0x0400_0200, 0x0001); // IE -- NOT flagged
+        let mut cpu = cpu_with_r0(0x03);
+        cpu.svc_register_ram_reset(&mut bus);
+
+        assert!(bus.area_is_zero(0x0200_0000, 0x10000), "EWRAM must clear");
+        assert!(bus.area_is_zero(0x0300_0000, 0x1F80), "IWRAM must clear");
+        assert_eq!(bus.get32(0x0300_7E00), 0xDEAD_BEEF, "IWRAM top survives");
+        // Unflagged regions untouched.
+        assert_eq!(bus.get32(0x0500_0000), 0xDEAD_BEEF, "Palette must survive");
+        assert_eq!(bus.get32(0x0600_0000), 0xDEAD_BEEF, "VRAM must survive");
+        assert_eq!(bus.get16(0x0400_0200), 0x0001, "IE must survive");
+        // Final DISPCNT blank is unconditional.
+        assert_eq!(bus.get16(0x0400_0000), 0x0080, "DISPCNT blank");
+    }
+
+    #[test]
+    fn halt_and_stop_write_haltcnt() {
+        let mut bus = TestBus::new();
+        let mut cpu = Cpu::new();
+        cpu.svc_halt(&mut bus);
+        assert_eq!(bus.mem.get(&0x0400_0301).copied().unwrap(), 0, "Halt: HALTCNT=0");
+        let mut bus2 = TestBus::new();
+        cpu.svc_stop(&mut bus2);
+        assert_eq!(bus2.mem.get(&0x0400_0301).copied().unwrap(), 0x80, "Stop: HALTCNT=0x80");
+    }
+
+    #[test]
+    fn soft_reset_rom_entry_rebuilds_state() {
+        let mut bus = TestBus::new();
+        bus.prefill_area(0x0300_7E00, 0x200); // protected IWRAM region
+        bus.put16(0x0400_0200, 0xFFFF); // garbage IE
+        let mut cpu = Cpu::new();
+        cpu.r[0] = 0xAAAA_AAAA;
+        cpu.r[12] = 0xBBBB_BBBB;
+        cpu.thumb = true; // must end in ARM state
+        cpu.set_mode(MODE_USR);
+        cpu.svc_soft_reset(&mut bus);
+
+        // Entrypoint 0x08000000 (flag byte 0 at 0x03FFFFFA).
+        assert_eq!(cpu.r[15], 0x0800_0008, "fetch resumes at 0x08000000");
+        assert!(!cpu.thumb, "ARM state after soft reset");
+        assert!(cpu.cpsr & (1 << 24) == 0, "T bit clear");
+        assert!(cpu.cpsr & (1 << 7) == 0, "I mask clear");
+        // r0-r12 zeroed.
+        for i in 0..13 {
+            assert_eq!(cpu.r[i], 0, "r{} must be zero", i);
+        }
+        // Stacks reset (SVC/IRQ/SYS banks).
+        assert_eq!(cpu.sp_bank[Cpu::bank_idx(MODE_SVC)], 0x0300_7FE0);
+        assert_eq!(cpu.r14_bank[Cpu::bank_idx(MODE_SVC)], 0);
+        assert_eq!(cpu.spsr_bank[Cpu::bank_idx(MODE_SVC)], 0);
+        assert_eq!(cpu.sp_bank[Cpu::bank_idx(MODE_IRQ)], 0x0300_7FA0);
+        assert_eq!(cpu.r14_bank[Cpu::bank_idx(MODE_IRQ)], 0);
+        assert_eq!(cpu.sp_bank[Cpu::bank_idx(MODE_USR)], 0x0300_7F00);
+        assert_eq!(cpu.r[13], 0x0300_7F00, "current SP");
+        // Protected IWRAM region cleared.
+        assert!(bus.area_is_zero(0x0300_7E00, 0x200 / 4), "IWRAM top cleared");
+    }
+
+    #[test]
+    fn soft_reset_ram_entry_when_flag_nonzero() {
+        let mut bus = TestBus::new();
+        bus.write8(0x03FF_FFFA, 0x02, 0); // nonzero flag -> RAM entrypoint
+        let mut cpu = Cpu::new();
+        cpu.svc_soft_reset(&mut bus);
+        assert_eq!(cpu.r[15], 0x0200_0008, "fetch resumes at 0x02000000");
+        assert!(!cpu.thumb, "ARM state");
+    }
+
+    #[test]
+    fn svc_call_routes_the_four_services() {
+        // 0x01 RegisterRamReset clears EWRAM via the dispatcher.
+        let mut bus = TestBus::new();
+        bus.prefill_area(0x0200_0000, 0x10000);
+        let mut cpu = cpu_with_r0(0x01); // EWRAM flag only
+        cpu.svc_call(0x01, &mut bus);
+        assert!(bus.area_is_zero(0x0200_0000, 0x10000), "svc_call 0x01");
+        // 0x02 Halt writes HALTCNT=0.
+        let mut bus2 = TestBus::new();
+        let mut cpu2 = Cpu::new();
+        cpu2.svc_call(0x02, &mut bus2);
+        assert_eq!(bus2.mem.get(&0x0400_0301).copied().unwrap(), 0);
+        // 0x03 Stop writes HALTCNT=0x80.
+        let mut bus3 = TestBus::new();
+        cpu2.svc_call(0x03, &mut bus3);
+        assert_eq!(bus3.mem.get(&0x0400_0301).copied().unwrap(), 0x80);
+    }
+}

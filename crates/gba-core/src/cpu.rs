@@ -282,6 +282,12 @@ impl Cpu {
         // stale flags before waiting for a fresh one.
         self.intr_flag_word |= (ie & iflg & 0xFF) as u16;
         let not_executed = self.r[15].wrapping_sub(8); // the instruction about to run
+        if std::env::var_os("GBA_IWAIT_DEBUG").is_some() {
+            eprintln!(
+                "[iwait] poll_irq TAKE r15={:08x} ne={:08x} ie={:04x} if={:04x} word={:04x} iw_active={}",
+                self.r[15], not_executed, ie, iflg, self.intr_flag_word, self.intr_wait_active
+            );
+        }
         self.enter_exception(
             self.vector_base.wrapping_add(0x18),
             MODE_IRQ,
@@ -300,6 +306,12 @@ impl Cpu {
     fn intr_wait_check<B: MemBus>(&mut self, bus: &mut B) -> bool {
         bus.write16(0x0400_0208, 0, self.r[15]); // IME = 0 (emibios strb r3)
         let matched = self.intr_wait_mask & self.intr_flag_word;
+        if std::env::var_os("GBA_IWAIT_DEBUG").is_some() {
+            eprintln!(
+                "[iwait] check r15={:08x} mask={:04x} word={:04x} matched={:04x}",
+                self.r[15], self.intr_wait_mask, self.intr_flag_word, matched
+            );
+        }
         if matched != 0 {
             self.intr_flag_word &= !matched; // ack (emibios bicne/strhne)
         }
@@ -419,6 +431,12 @@ impl Cpu {
         // itself issues an SWI while an IntrWait is parked sees that nested
         // service's r0/r3 acked; the real BIOS runs the wait loop from the
         // stack instead. Not observed in any test or commercial ROM trace.
+        if std::env::var_os("GBA_IWAIT_DEBUG").is_some() && self.intr_wait_active {
+            eprintln!(
+                "[iwait] gate r15={:08x} need={:08x} halted={} active={}",
+                self.r[15], self.vector_base.wrapping_add(16), self.halted, self.intr_wait_active
+            );
+        }
         if self.intr_wait_active
             && !self.halted
             && self.r[15] == self.vector_base.wrapping_add(16)
