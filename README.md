@@ -19,6 +19,19 @@ neu in Rust implementieren.
 - [x] Phase 6b: GUI (handgeschriebene SDL2-FFI, headless-Parität AE=0, Zyklus-Parität byte-identisch zur C++-GUI)
 - [x] Phase 7: parity-complete (11/11 ROMs: Zyklen+PNG+WAV-Bytes; 8 Trace-Logs byte-identisch) + Release (musl-static Tarball, Perf 16–23 % schneller als C++ -O3)
 
+## gba-gui — Build & Start
+
+**[→ docs/GUI-ANLEITUNG.md](docs/GUI-ANLEITUNG.md)** — eindeutige Schritt-für-Schritt-Anleitung
+(inkl. Pflicht-Check für den DMA-Runaway-Guard `605cb79` und `--release`-Pflicht).
+Kurzform:
+
+```sh
+git pull origin main
+git log -1 --oneline     # muss 605cb79 (oder neuer) sein
+cargo build --release -p gba-gui
+./target/release/gba-gui DeinRom.gba --bios crates/gba-tests/bios/emibios_gba_bios.bin
+```
+
 ## `gba-cli` — Headless-Treiber (Phase 6a)
 
 Rust-Rewrite des C++-`gba_cli`; Argumente, Exit-Codes und Ausgabeformate sind
