@@ -15,7 +15,10 @@ use gba_core::bus::MemBus;
 use gba_core::cpu::Cpu;
 
 const EWRAM: u32 = 0x0200_0000;
-const REG_SOUNDBIAS: u32 = 0x0400_0004;
+// Ground truth: emibios `definitions.s` (`.equ REG_SOUNDBIAS, 0x04000088`),
+// mGBA `io.h` (`GBA_REG_SOUNDBIAS = 0x088`), gta-rust `apu.rs` (`SND_BIAS`).
+// 0x04000004 is DISPSTAT -- the service used to ramp the wrong register.
+const REG_SOUNDBIAS: u32 = 0x0400_0088;
 
 /// Minimal bus: EWRAM (Vec, heap) + a plain SOUNDBIAS register with a write
 /// log so "register untouched" edges are observable.

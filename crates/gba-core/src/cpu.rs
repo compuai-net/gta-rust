@@ -663,14 +663,22 @@ impl Cpu {
                     let ty = (w >> 5) & 3;
                     let amt = (w >> 7) & 0x1F;
                     let (off, _dummy) = barrel_shift(self.r[rm as usize], ty, amt, self.flag_c());
-                    (
-                        off,
-                        if u {
-                            rn.wrapping_add(off)
-                        } else {
-                            rn.wrapping_sub(off)
-                        },
-                    )
+                    if p {
+                        (
+                            off,
+                            if u {
+                                rn.wrapping_add(off)
+                            } else {
+                                rn.wrapping_sub(off)
+                            },
+                        )
+                    } else {
+                        // post-index register offset (bit24=0, e.g. clang's
+                        // `str r0, [r1], r2` = 0xE6810002; mGBA decoder-arm.c
+                        // decodes the POST_INCREMENT|WRITEBACK form): the access
+                        // happens at [Rn]; Rn is updated after the access.
+                        (off, rn)
+                    }
                 } else {
                     let off = w & 0xFFF;
                     (
@@ -714,6 +722,16 @@ impl Cpu {
                     } else if wb {
                         self.r[rn_idx as usize] = mem_addr; // pre: if W
                     }
+                } else if !p {
+                    // post-index register offset (bit24=0): Rn := Rn +/- offset,
+                    // always written back (mGBA: POST_INCREMENT|WRITEBACK,
+                    // independent of bit21). Gold: clang `str r0, [r1], r2` =
+                    // 0xE6810002, mGBA fmt=10A5 (POST|WB|REGISTER_OFFSET).
+                    self.r[rn_idx as usize] = if u {
+                        rn.wrapping_add(offset)
+                    } else {
+                        rn.wrapping_sub(offset)
+                    };
                 } else if wb {
                     // register-offset form with W (bit 21): Rn := accessed address.
                     // Gold: mGBA decoder-arm.c block -7A- (STR,P,U,W) decodes as
@@ -787,6 +805,74 @@ impl Cpu {
                 }
                 next = target;
                 cost = if b27_24 == 0xB { 3 } else { 2 };
+            } else if (w >> 25) & 1 == 0
+                && (w >> 22) & 1 == 0
+                && ((w >> 8) & 0xF) == 0
+                && (b7_4 == 0xB || b7_4 == 0xD || b7_4 == 0xF)
+            {
+                // ===== halfword / signed single transfer, REGISTER offset =====
+                // Unified form covering bits[27:24]=0000 (E0x, post-index) and
+                // 0001 (E1x, plain / pre-index). Verified against clang-19.1.7
+                // round-trips + mGBA decoder-arm.c (fmt 10A5/20A5 = post-index):
+                //   bit25=0 (not a DP immediate), bit22=0 (register offset),
+                //   bits[11:8]=0 (halfword register forms always have [11:8]=0;
+                //   excludes DP register-shift with Rs>=9, whose [7:4] would
+                //   otherwise land in 0xB/0xD/0xF), bits[7:4]=1011/1101/1111
+                //   (STRH/LDRH, LDRSB, LDRSH). ARMv4T has NO shifted register
+                //   offset for halfword forms (clang rejects `strh r0,[r1],r2,lsl #1`).
+                //   bit24=1: plain (bit21=0) / pre-index+writeback (bit21=1):
+                //            addr = U ? Rn+Rm : Rn-Rm
+                //   bit24=0: post-index: addr = Rn, then Rn = U ? Rn+Rm : Rn-Rm
+                //            (always written back; mGBA POST_INCREMENT|WRITEBACK)
+                //   bit23=U, bit20=L, Rn=[19:16], Rt=[15:12], Rm=[3:0].
+                // The emibios ObjAffineSet handler's `strh r12, [r1], r3`
+                // (0xE081C0B3) is exactly this form.
+                let u = (w >> 23) & 1 != 0;
+                let p = (w >> 24) & 1 != 0;
+                let wb = (w >> 21) & 1 != 0;
+                let l = (w >> 20) & 1 != 0;
+                let rn_idx = (w >> 16) & 0xF;
+                let rt = (w >> 12) & 0xF;
+                let rm = w & 0xF;
+                let rn = self.r[rn_idx as usize];
+                let rm_val = self.r[rm as usize];
+                let mem_addr = if p {
+                    if u {
+                        rn.wrapping_add(rm_val)
+                    } else {
+                        rn.wrapping_sub(rm_val)
+                    }
+                } else {
+                    rn // post-index: the access happens at [Rn]
+                };
+                if l {
+                    let result = if b7_4 == 0xB {
+                        bus.read16(mem_addr, addr, true) as u32
+                    } else if b7_4 == 0xD {
+                        (bus.read8(mem_addr, addr, true) as i8) as i32 as u32
+                    } else {
+                        (bus.read16(mem_addr, addr, true) as i16) as i32 as u32
+                    };
+                    if rt == 15 {
+                        next = result;
+                    } else {
+                        self.r[rt as usize] = result;
+                    }
+                } else if b7_4 == 0xB {
+                    bus.write16(mem_addr, (self.r[rt as usize] & 0xFFFF) as u16, addr);
+                }
+                if !p {
+                    // post-index: always write back Rn := Rn +/- Rm
+                    self.r[rn_idx as usize] = if u {
+                        rn.wrapping_add(rm_val)
+                    } else {
+                        rn.wrapping_sub(rm_val)
+                    };
+                } else if wb {
+                    // pre-index with W (bit 21): Rn := accessed address
+                    self.r[rn_idx as usize] = mem_addr;
+                }
+                cost = 2;
             } else if b27_24 == 0x1 {
                 // ===== misc / halfword / signed (bits[27:24]==0001) =====
                 if (w & 0x0FFF_FFF0) == 0x012F_FF10 {
@@ -819,38 +905,6 @@ impl Cpu {
                     }
                     self.r[rd as usize] = loaded;
                     cost = 3;
-                } else if (w >> 22) & 1 == 0 && (b7_4 == 0xB || b7_4 == 0xD || b7_4 == 0xF) {
-                    // ---- halfword / signed single transfer, REGISTER offset ----
-                    // bits[27:24]=0001, bit22=0, bits[7:4]=1011/1101/1111.
-                    // ARMv4T has NO shifted register offset for halfword forms:
-                    // memAddr = U ? Rn+Rm : Rn-Rm, U=bit23, L=bit20, Rm=[3:0].
-                    let u = (w >> 23) & 1 != 0;
-                    let l = (w >> 20) & 1 != 0;
-                    let rn_idx = (w >> 16) & 0xF;
-                    let rt = (w >> 12) & 0xF;
-                    let rm = w & 0xF;
-                    let mem_addr = if u {
-                        self.r[rn_idx as usize].wrapping_add(self.r[rm as usize])
-                    } else {
-                        self.r[rn_idx as usize].wrapping_sub(self.r[rm as usize])
-                    };
-                    if l {
-                        let result = if b7_4 == 0xB {
-                            bus.read16(mem_addr, addr, true) as u32
-                        } else if b7_4 == 0xD {
-                            (bus.read8(mem_addr, addr, true) as i8) as i32 as u32
-                        } else {
-                            (bus.read16(mem_addr, addr, true) as i16) as i32 as u32
-                        };
-                        if rt == 15 {
-                            next = result;
-                        } else {
-                            self.r[rt as usize] = result;
-                        }
-                    } else if b7_4 == 0xB {
-                        bus.write16(mem_addr, (self.r[rt as usize] & 0xFFFF) as u16, addr);
-                    }
-                    cost = 2;
                 } else if ((w >> 24) & 0xF) == 0x1
                     && (w >> 23) & 1 == 0
                     && (w >> 21) & 1 == 0
@@ -2469,6 +2523,194 @@ mod tests {
         cpu.step_arm(&mut bus);
         assert_eq!(bus.read32(0x0200_0030, 0, false), 0x7777_7777, "store at r6 - (r5<<2)");
         assert_eq!(cpu.r[6], 0x0200_0030, "writeback: Rn := accessed address");
+    }
+
+    #[test]
+    fn arm_halfword_register_offset_all_forms() {
+        // Gold: clang-19.1.7 round-trips + mGBA decoder-arm.c (E0x post-index
+        // decodes as fmt=10A5/20A5 = POST_INCREMENT|WRITEBACK|REGISTER_OFFSET).
+        // Golden 1 -- the exact emibios ObjAffineSet word `strh r12, [r1], r3`
+        // (0xE081C0B3): halfword store at [r1], then r1 += r3.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE081_C0B3, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[3] = 2;
+        cpu.r[12] = 0x1234_ABCD;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read16(0x0200_0000, 0, false), 0xABCD, "halfword at [r1]");
+        assert_eq!(cpu.r[1], 0x0200_0002, "post-index: r1 += r3");
+
+        // Golden 2 -- plain store, no writeback: `strh r0, [r1, r2]`
+        // (0xE18100B2): store at r1+r2, r1 unchanged.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE181_00B2, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 4;
+        cpu.r[0] = 0x9999;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read16(0x0200_0004, 0, false), 0x9999);
+        assert_eq!(cpu.r[1], 0x0200_0000, "plain: r1 unchanged");
+
+        // Golden 3 -- pre-index store: `strh r0, [r1, r2]!` (0xE1A100B2):
+        // store at r1+r2, r1 := r1+r2.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE1A1_00B2, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 6;
+        cpu.r[0] = 0x4444;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read16(0x0200_0006, 0, false), 0x4444);
+        assert_eq!(cpu.r[1], 0x0200_0006, "pre-index: r1 := accessed address");
+
+        // Golden 4 -- post-index load: `ldrh r0, [r1], r2` (0xE09100B2):
+        // load from [r1], r1 += r2.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE091_00B2, 0);
+        bus.put16(0x0200_0000, 0xBEEF);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 2;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0xBEEF, "load from [r1]");
+        assert_eq!(cpu.r[1], 0x0200_0002, "post-index load: r1 += r2");
+
+        // Golden 5 -- U=0 plain store: `strh r0, [r1, -r2]` (0xE10100B2):
+        // store at r1-r2, r1 unchanged.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE101_00B2, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0010;
+        cpu.r[2] = 4;
+        cpu.r[0] = 0x5555;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read16(0x0200_000C, 0, false), 0x5555);
+        assert_eq!(cpu.r[1], 0x0200_0010, "U=0 plain: r1 unchanged");
+
+        // Golden 6 -- ldrsh sign-extends: `ldrsh r0, [r1, r2]` (0xE19100F2).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE191_00F2, 0);
+        bus.put16(0x0200_0008, 0x8000);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 8;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0xFFFF_8000, "ldrsh sign-extends 0x8000");
+
+        // Golden 7 -- ldrsb post-index: `ldrsb r0, [r1], r2` (0xE09100D2).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE091_00D2, 0);
+        bus.write8(0x0200_0000, 0x80, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 1;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0xFFFF_FF80, "ldrsb sign-extends 0x80");
+        assert_eq!(cpu.r[1], 0x0200_0001, "ldrsb post-index: r1 += r2");
+    }
+
+    #[test]
+    fn arm_single_transfer_register_offset_post_index() {
+        // Word/byte family post-index register offset (bit24=0): clang's
+        // `str r0, [r1], r2` = 0xE6810002, `ldr r0, [r1], r2` = 0xE6910002,
+        // `strb r0, [r1], r2` = 0xE6C10002; mGBA decodes these as
+        // POST_INCREMENT|WRITEBACK (fmt=10A5/20A5). Before the fix the
+        // register path ignored bit24 and always used pre-index semantics.
+        // Golden 1 -- str post-index.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE681_0002, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 4;
+        cpu.r[0] = 0xDEAD_BEEF;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read32(0x0200_0000, 0, false), 0xDEAD_BEEF, "word at [r1]");
+        assert_eq!(cpu.r[1], 0x0200_0004, "post-index: r1 += r2");
+
+        // Golden 2 -- ldr post-index.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE691_0002, 0);
+        bus.write32(0x0200_0000, 0x1234_5678, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 8;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0x1234_5678, "load from [r1]");
+        assert_eq!(cpu.r[1], 0x0200_0008, "ldr post-index: r1 += r2");
+
+        // Golden 3 -- strb post-index (U=0 variant check not needed; bit24=0
+        // is the only post-index marker in this family).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE6C1_0002, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x0200_0000;
+        cpu.r[2] = 2;
+        cpu.r[0] = 0x1234_5678;
+        cpu.step_arm(&mut bus);
+        assert_eq!(bus.read8(0x0200_0000, 0, false), 0x78, "byte at [r1]");
+        assert_eq!(cpu.r[1], 0x0200_0002, "strb post-index: r1 += r2");
+    }
+
+    #[test]
+    fn arm_halfword_branch_does_not_steal_data_processing() {
+        // Safety of the unified halfword-register branch condition
+        // (bit25=0 && bit22=0 && [11:8]=0 && [7:4] in {B,D,F}): data-processing
+        // words whose bits could otherwise match must still execute as DP.
+        // Empirically verified against clang-19.1.7 + mGBA:
+        //   - DP immediates carry bit25=1 (excluded),
+        //   - DP immediate-shift operands give [7:4] in {8,9,A,C,E} (bit4=0),
+        //   - DP register-shift operands carry [11:8]=Rs (excluded by [11:8]=0
+        //     for Rs>=9, the only ones whose [7:4] would land in {B,D,F}).
+        // Golden 1 -- `add r0, r1, #0xB0` (0xE28100B0): imm nibble B at [7:4],
+        // bit25=1. Must compute r0 = r1 + 176.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE281_00B0, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0x100;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0x1B0, "add imm: not stolen by halfword branch");
+
+        // Golden 2 -- `and r0, r1, r2, lsr #1` (0xE00100A2): [7:4]=A.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE001_00A2, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0xF0;
+        cpu.r[2] = 0x30;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0x10, "and lsr#1: not stolen");
+
+        // Golden 3 -- `add r0, r1, r2, lsr r10` (0xE0810A32): register-shift
+        // DP with Rs=r10 -> [11:8]=A, [7:4]=3. Must compute r0 = r1 + (r2 >> 1).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE081_0A32, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[1] = 0xFF;
+        cpu.r[2] = 0x100;
+        cpu.r[10] = 1;
+        cpu.r[0] = 0;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0x17F, "add reg-shift r10: r1 + (r2 >> 1) = 0xFF + 0x80");
     }
 
 }

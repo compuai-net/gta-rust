@@ -1169,7 +1169,7 @@ impl Cpu {
     // ------------------------------------------------------------------
     // SWI 0x19 -- SoundBias
     // ------------------------------------------------------------------
-    /// Ramp the SOUNDBIAS (0x04000004, bias field bits 1-9, bit 0 unused)
+    /// Ramp the SOUNDBIAS (0x04000088, bias field bits 1-9, bit 0 unused)
     /// toward a target level at two register units per step. Entry: r0 =
     /// target select (0 picks bias target 0x000, nonzero picks 0x200);
     /// r1 = delay count, ignored on GBA. Return: r1 = the final SOUNDBIAS
@@ -1178,7 +1178,7 @@ impl Cpu {
     /// target 0x000 ramps down from any start. Mirrors emibios
     /// `src/swi/audio/sound_bias.s` and the Zig `SoundBias` vectors.
     pub fn svc_sound_bias<B: MemBus>(&mut self, bus: &mut B) {
-        const REG_SOUNDBIAS: u32 = 0x0400_0004;
+        const REG_SOUNDBIAS: u32 = 0x0400_0088;
         let pc = self.r[15];
         let mut cur = bus.read16(REG_SOUNDBIAS, pc, false);
         cur &= !1; // clear bit 0 (unused); walk parity preserved
@@ -1485,6 +1485,28 @@ mod tests {
         assert_eq!(bus.get16(0x0400_0200), 0x0001, "IE must survive");
         // Final DISPCNT blank is unconditional.
         assert_eq!(bus.get16(0x0400_0000), 0x0080, "DISPCNT blank");
+    }
+
+    /// Pins from emibios `tests/audio/swi_sound_bias_test.zig`: boot state
+    /// leaves SOUNDBIAS (0x04000088) at 0x200 and the twelve commands run
+    /// in place (the register persists across calls). The old code ramped
+    /// DISPSTAT (0x04000004) instead -- this replays the exact Zig sequence
+    /// and checks both the returned r1 and the register itself.
+    #[test]
+    fn svc_sound_bias_pins() {
+        let targets = [0u32, 0, 1, 0, 0xFFFF, 5, 0, 0x10000, 0x80000000, 0, 1, 1];
+        let want = [0u32, 0, 0x200, 0, 0x200, 0x200, 0, 0x200, 0x200, 0, 0x200, 0x200];
+        let mut bus = TestBus::new();
+        bus.put16(0x0400_0088, 0x200); // boot state
+        let mut cpu = Cpu::new();
+        cpu.r[15] = 0x0800_0000;
+        for (i, &tg) in targets.iter().enumerate() {
+            cpu.r[0] = tg;
+            cpu.r[1] = 4; // delay count, ignored on GBA
+            cpu.svc_sound_bias(&mut bus);
+            assert_eq!(cpu.r[1], want[i], "case {i}: target {tg:#x}");
+            assert_eq!(bus.get16(0x0400_0088), want[i] as u16, "case {i}: register");
+        }
     }
 
     #[test]
