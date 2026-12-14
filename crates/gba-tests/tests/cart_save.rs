@@ -379,11 +379,13 @@ fn test_eeprom(ck: &mut Checks) {
 // --- Bus + DMA3 integration (the real GBATEK path) ----------------------------
 
 fn arm_dma3(bus: &mut Bus, src: u32, dst: u32, transfers: u32) {
-    // C++ test writes 0x40000D4..0x40000DE (7 hex digits = 0x040000D4..);
-    // the DMA register block sits at DMA_BASE 0x040000B0 (4 ch x 12 bytes).
+    // The DMA register block sits at DMA_BASE 0x040000B0 (4 ch x 12 bytes).
+    // Hardware/mGBA semantics: the DMA3 word count is the NUMBER of transfers
+    // (0 = max), so program CNT_L3 = `transfers` directly. The old
+    // `transfers - 1` encoded the removed cntL+1 off-by-one bug.
     bus.write32(0x0400_00D4, src, PC); // SAD3
     bus.write32(0x0400_00D8, dst, PC); // DAD3
-    bus.write16(0x0400_00DC, (transfers - 1) as u16, PC); // CNT_L3
+    bus.write16(0x0400_00DC, transfers as u16, PC); // CNT_L3 = number of transfers
     bus.write16(0x0400_00DE, 0x8000, PC); // CNT_H3: enable, 16-bit, inc/inc, immediate
 }
 

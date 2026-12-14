@@ -889,7 +889,7 @@ impl Bus {
         }
         self.dma.ch[c].queued = false; // before the copy: re-entrancy guard for drain()
 
-        let n = self.dma.ch[c].transfers();
+        let n = self.dma.ch[c].transfers(c);
         let w32 = self.dma.ch[c].word32();
         let step = if w32 { 4u32 } else { 2 };
         let sc = self.dma.ch[c].src_ctrl();
@@ -1044,7 +1044,7 @@ impl Bus {
         for c in 0..4 {
             let (queued, enabled, dad, transfers, unit) = {
                 let d = &self.dma.ch[c];
-                (d.queued, d.enabled(), d.dad, d.transfers(), d.unit_size())
+                (d.queued, d.enabled(), d.dad, d.transfers(c), d.unit_size())
             };
             if queued && enabled {
                 let lo = dad;
@@ -1137,7 +1137,10 @@ impl Bus {
         } else if is_io(a) {
             self.io_read32(a)
         } else if is_palette(a) {
-            self.palette[((a & 0x3FE) >> 1) as usize] as u32
+            // mGBA memory.c LOAD_PALETTE_RAM: a 32-bit access reads the full
+            // word (two u16 entries); address masked with (SIZE - 4) = 0x3FC.
+            let idx = ((a & 0x3FC) >> 1) as usize;
+            (self.palette[idx] as u32) | ((self.palette[idx + 1] as u32) << 16)
         } else if is_vram(a) {
             le_word(&self.vram, (a - 0x0600_0000) as usize)
         } else if is_oam(a) {
@@ -1266,7 +1269,11 @@ impl Bus {
         } else if is_io(a) {
             self.io_write(a, v, 4);
         } else if is_palette(a) {
-            self.palette[((a & 0x3FE) >> 1) as usize] = v as u16;
+            // mGBA memory.c STORE_PALETTE_RAM: a 32-bit access writes the full
+            // word (two u16 entries); address masked with (SIZE - 4) = 0x3FC.
+            let idx = ((a & 0x3FC) >> 1) as usize;
+            self.palette[idx] = v as u16;
+            self.palette[idx + 1] = (v >> 16) as u16;
         } else if is_vram(a) {
             put_word(&mut self.vram, (a - 0x0600_0000) as usize, v);
         } else if is_oam(a) {

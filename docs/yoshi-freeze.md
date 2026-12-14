@@ -56,26 +56,55 @@ das Spiel auf eine Bedingung (DMA-Completion, Tilemap-/Paletten-Upload oder Timi
 Hintergrund-Upload. **Nicht abschließend geklärt.** Erforderlich: mGBA-Zstandsvergleich am
 Freeze-Punkt (DMA/VRAM/Palette/DISPCNT) oder tiefes RE des Menu-Rendering-Routiners.
 
-## 5. Offener Fork — DMA-Hardware-Genauigkeit vs C++-Parität
-Der WIP-DMA-Fix (hardware-genau) lässt 4 Tests brechen, die gegen C++-Goldens laufen:
-- `png_wav_cycle_parity_all_roms`, `dma3stream` (Framebuffer/Zyklen vs C++-Golden)
-- `cart_save_media_parity` (assert `ck.n == 96`)
-- `cart_rom_persistence_green_blue` (EEPROM-Puffer 0xFF-Header)
+## 5. Erledigter Fork — DMA-Hardware-Genauigkeit (2026-12-14)
+**Entschieden: Option (a)** — Hardware-Genauigkeit behalten. Die C++-Referenz ist
+nicht mehr maßgeblich (User-Entscheidung 2026-12-14: „C++ ist tot"); Ground Truth
+sind GBATEK (Nocash) + mGBA-Quellcode.
 
-**Ursache:** Die Test-ROMs (`gba-emulator/tests/asm/gen_cart_test.py`, `gen_dma3stream_test.py`)
-setzen `CNT_LO = transfers - 1` (`sub r2, r2, #1`, alte `cntL+1`-Konvention). Unter
-Hardware-Semantik clockt der DMA ein Transfer zu wenig.
-**Optionen:**
-- **(a) Hardware-Genauigkeit behalten** (korrekt für echtes GBA-Verhalten): Test-ROMs neu
-  generieren (`sub r2, r2, #1` entfernen → `CNT_LO = transfers`), Goldens neu aufzeichnen,
-  C++-Referenz angleichen bzw. Paritäts-Test anpassen. Keystone 0.9.2 verfügbar.
-- **(b) C++-Parität behalten:** WIP zurücknehmen → Yoshi bleibt beim „corrupted"-Screen.
+**Umsetzung (committiert):**
+- `dma.rs: transfers(channel)` — CNT_L = Anzahl der Transfers (0 = Max):
+  ch0–2 `CNT_L & 0x3FFF`, 0 → 0x4000; ch3 volles 16-Bit-CNT_L, 0 → 0x10000.
+  Entspringt mGBA `dma.c: GBADMAReload`. Das alte `(cntL + 1)` schrieb bei jedem
+  DMA **ein Unit zu viel** — die Ursache des Crash-Bandicoot-XS-Tile-Noise
+  (Palette/EWRAM-Quellenfenster überliefert).
+- Test-ROMs neu generiert aus den Generatoren in `crates/gba-tests/roms/`
+  (`gen_cart_test.py`, `gen_dma3stream_test.py`, `gen_fifo_stress_test.py`):
+  `sub r2, r2, #1` entfernt → `CNT_LO = transfers`.
+- `cart_save.rs: arm_dma3` schreibt `CNT_L3 = transfers` (nicht mehr `transfers - 1`).
+- Regressionstest `bus_mmio.rs: dma_transfer_count_is_exact_not_plus_one`
+  (Reine Zähler-Dekodierung + End-to-End dma0/dma3).
+- Suite: **212/212 grün** (Goldens konsistent).
+- **Crash Bandicoot XS mit `--bios`:** 600 Frames → sauberer UNIVERSAL-Intro-Screen
+  (Globe/„UNIVERSAL INTERACTIVE"/Sternenhimmel), **kein Tile-Noise mehr**.
 
-## 6. Nächste Schritte (Empfehlung)
-1. **DMA-Fix absichern** (§5a): Test-ROM-Regenerierung + Golden-Adaption → verifizierte
-   Progression committ-fähig machen (Suite muss wieder grün).
-2. **Menu-Freeze jagen:** mGBA-Zstandsvergleich am Freeze-Punkt oder DMA-Instrumentierung
-   (welcher Transfer / welche Bedingung fehlt).
+## 6. Texture-Test-ROM + Palette-Word-Bug (2026-12-14)
+Als Repro für die Bug-Klasse „DMA schreibt ein Unit zu viel" wurde
+`data/texture_test.gba` (Generator `roms/gen_texture_test.py`, Test
+`tests/dma_texture.rs`) hinzugefügt:
+- **Phase 1:** DMA3 32-Bit, CNT_L3 = 64 → exakt 256 B Textur nach VRAM 0x06010000,
+  Sentinel-Guard 0x5A5A5A5A×4 bei 0x06010100 (direkt hinter dst — beim alten +1
+  Bug würde das 65. Unit den Guard überschreiben).
+- **Phase 2:** DMA3 16-Bit, CNT_L3 = 16 → exakt 32 B Palette nach 0x05000200,
+  Guard 0x3C3C3C3C×2 bei 0x05000220.
+- ROM prüft selbst (Verdikt als Roh-Bits nach EWRAM 0x02000200: 1=Phase1, 2=Phase2)
+  und füllt den Mode-3-Screen grün (PASS) / rot (FAIL) — der Fill endet bei
+  0x06010000, damit Textur + Guard für die unabhängigen Test-Assertions
+  beobachtbar bleiben.
+
+**Der Test deckte einen zweiten Hardware-Genauigkeits-Bug auf:** `Bus::read32` /
+`Bus::write32` für den Palette-Bereich griffen nur **ein** Entry (`v as u16` bzw.
+einzelnes `as u32`) und verworfen damit das hohe Halfword. mGBA
+`memory.c: LOAD_PALETTE_RAM / STORE_PALETTE_RAM`: 32-Bit-Zugriff liest/schreibt
+das **volle Word** (zwei u16-Entries), Adresse maskiert mit
+`(GBA_SIZE_PALETTE_RAM - 4) = 0x3FC`. Fix in `bus.rs` + Regressionstest
+`bus_mmio.rs: palette_word_access_is_full_word` (Word-Roundtrip, 0x3FC-Grenze,
+DMA3-32-Bit-Pfad). Phase 2 der Texture-ROM schlug vorher mit Verdikt 0x0002 fehl
+(Guard-Halbwert 0x0000), nach dem Fix: Verdikt 0, grüner Screen.
+
+## 7. Offen
+- BIOS-less-Freeze (LR-Bank-Korruption im IntrWait-Park/Wake-Pfad): siehe
+  `docs/crash-bandicoot-xs-freeze.md` — bewusst nicht implementiert
+  (Paritätsrisiko gegen den `--bios`-Retail-Pfad).
 
 ## Anhänge — Debug-Werkzeuge (untracked, uncommitted)
 - `crates/gba-core/examples/yosvb.rs` — VBlank-Dynamik-Probe (State/DISP/IE/IF/IME/DMA pro Frame

@@ -617,3 +617,114 @@ fn bios_shim_words_parity() {
         );
     }
 }
+
+// ------------------------------------------------- DMA transfer-count (off-by-one)
+//
+// Hardware/mGBA semantics (GBATEK Nocash + mGBA src/gba/dma.c): the word-count
+// register is the NUMBER of units to transfer (0 = max), NOT number-minus-one.
+// Regression guard for the `cntL + 1` off-by-one that wrote one extra unit per
+// DMA and corrupted Crash Bandicoot XS' palette / EWRAM source window.
+#[test]
+fn dma_transfer_count_is_exact_not_plus_one() {
+    use gba_core::dma::DmaChannel;
+
+    // Pure count-decoder checks.
+    let mut ch = DmaChannel::EMPTY;
+    ch.cnt_l = 0x100;
+    assert_eq!(ch.transfers(3), 256, "dma3 CNT_L=0x100 -> 256 units");
+    ch.cnt_l = 0;
+    assert_eq!(ch.transfers(3), 0x10000, "dma3 CNT_L=0 -> max 0x10000");
+    assert_eq!(ch.transfers(0), 0x4000, "dma0 CNT_L=0 -> max 0x4000");
+    ch.cnt_l = 0x3FFF;
+    assert_eq!(ch.transfers(0), 0x3FFF, "dma0 CNT_L=0x3FFF -> 0x3FFF");
+    ch.cnt_l = 0x4000; // bit14 ignored on dma0-2 -> masks to 0 -> 0 = max
+    assert_eq!(ch.transfers(0), 0x4000, "dma0 CNT_L bit14 masked, 0 = max");
+
+    // End-to-end: dma3 copies exactly CNT_L halfwords (not CNT_L+1).
+    let src = 0x0200_0000u32;
+    let dst = 0x0200_1000u32;
+    let mut bus = Bus::new();
+    for i in 0..16u32 {
+        bus.write16(src + 2 * i, (0xAA00 | i) as u16, PC);
+        bus.write16(dst + 2 * i, 0x5555, PC);
+    }
+    bus.write32(0x0400_00D4, src, PC); // SAD3
+    bus.write32(0x0400_00D8, dst, PC); // DAD3
+    bus.write16(0x0400_00DC, 8, PC); // CNT_L3 = 8 transfers
+    bus.write16(0x0400_00DE, 0x8000, PC); // CNT_H3: enable,16-bit,inc/inc,imm
+    for i in 0..8u32 {
+        assert_eq!(
+            bus.read16(dst + 2 * i, PC, false),
+            (0xAA00 | i) as u16,
+            "dst[{i}] copied"
+        );
+    }
+    assert_eq!(
+        bus.read16(dst + 16, PC, false),
+        0x5555,
+        "dst[8] NOT copied (count is exact, no +1)"
+    );
+
+    // End-to-end: dma0 same contract.
+    let mut bus = Bus::new();
+    for i in 0..16u32 {
+        bus.write16(src + 2 * i, (0xAA00 | i) as u16, PC);
+        bus.write16(dst + 2 * i, 0x5555, PC);
+    }
+    bus.write32(0x0400_00B0, src, PC); // SAD0
+    bus.write32(0x0400_00B4, dst, PC); // DAD0
+    bus.write16(0x0400_00B8, 8, PC); // CNT_L0 = 8
+    bus.write16(0x0400_00BA, 0x8000, PC); // CNT_H0: enable,16-bit,inc/inc,imm
+    assert_eq!(
+        bus.read16(dst + 14, PC, false),
+        (0xAA00 | 7) as u16,
+        "dma0 dst[7] copied"
+    );
+    assert_eq!(
+        bus.read16(dst + 16, PC, false),
+        0x5555,
+        "dma0 dst[8] NOT copied (count is exact, no +1)"
+    );
+}
+
+// ------------------------------------------------- Palette 32-bit word access
+//
+// mGBA memory.c (LOAD_PALETTE_RAM / STORE_PALETTE_RAM): a 32-bit access to
+// palette RAM reads/writes the FULL word (two u16 entries); the address is
+// masked with (GBA_SIZE_PALETTE_RAM - 4) = 0x3FC. gta-rust once implemented
+// word access as a single entry (write32 kept only `v as u16`, read32
+// returned one entry), silently dropping the high halfword. Caught by
+// data/texture_test.gba (phase-2 palette guard read as a word), fixed
+// 2026-12-14 — see docs. Regression guard below.
+#[test]
+fn palette_word_access_is_full_word() {
+    let mut bus = Bus::new();
+
+    // write32 -> BOTH entries; read32 -> full word round-trip.
+    bus.write32(0x0500_0200, 0x1234_5678, PC);
+    assert_eq!(bus.read16(0x0500_0200, PC, false), 0x5678, "low entry of word");
+    assert_eq!(bus.read16(0x0500_0202, PC, false), 0x1234, "high entry of word");
+    assert_eq!(bus.read32(0x0500_0200, PC, false), 0x1234_5678, "word round-trip");
+
+    // Boundary: word access at 0x050003FE masks to 0x3FC (entries 510/511),
+    // exactly like mGBA's `address & (SIZE - 4)`.
+    bus.write32(0x0500_03FE, 0xABCD_EF01, PC);
+    assert_eq!(bus.read16(0x0500_03FC, PC, false), 0xEF01, "entry 510");
+    assert_eq!(bus.read16(0x0500_03FE, PC, false), 0xABCD, "entry 511");
+    assert_eq!(bus.read32(0x0500_03FE, PC, false), 0xABCD_EF01, "boundary word");
+
+    // 16-bit access still touches exactly one entry (no collateral).
+    bus.write16(0x0500_0204, 0x00AA, PC);
+    assert_eq!(bus.read16(0x0500_0206, PC, false), 0x0000, "neighbour untouched");
+
+    // DMA3 32-bit single-word transfer into the palette writes both entries
+    // (the DMA unit loop routes through Bus::write32).
+    let mut bus = Bus::new();
+    bus.write32(0x0200_0000, 0xCAFE_F00D, PC); // EWRAM source word
+    bus.write32(0x0400_00D4, 0x0200_0000, PC); // SAD3 (increment)
+    bus.write32(0x0400_00D8, 0x0500_0210, PC); // DAD3 -> entry 264
+    bus.write16(0x0400_00DC, 1, PC);           // CNT_L3 = 1 transfer
+    bus.write16(0x0400_00DE, 0x8400, PC);      // CNT_H3: enable + 32-bit + imm
+    assert_eq!(bus.read16(0x0500_0210, PC, false), 0xF00D, "dma3 word -> low entry");
+    assert_eq!(bus.read16(0x0500_0212, PC, false), 0xCAFE, "dma3 word -> high entry");
+}

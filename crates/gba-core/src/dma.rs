@@ -9,7 +9,7 @@
 //! the C++ `DmaChannel` predicate helpers (they take `&self` only).
 //!
 //! Modeled (GBATEK "DMA Transfer Channels"), 1:1 with the C++ reference:
-//!   - 4 channels: SAD/DAD word regs, CNT_L word count (transfers = CNT_L+1),
+//!   - 4 channels: SAD/DAD word regs, CNT_L word count (transfers = CNT_L; 0 = max),
 //!     CNT_H control: dest ctrl (5-6), src ctrl (7-8), repeat (9), 32-bit
 //!     (10), start timing (12-13: immediate/VBlank/HBlank/special), IRQ-on-end
 //!     (14), enable (15).
@@ -36,7 +36,8 @@ pub struct DmaChannel {
     pub sad: u32,
     /// Dest address (word reg).
     pub dad: u32,
-    /// Word count (transfers = cntL + 1).
+    /// Word count register. Hardware semantics: number of transfers =
+    /// CNT_L (0 = max). See `transfers`.
     pub cnt_l: u16,
     /// Control.
     pub cnt_h: u16,
@@ -90,9 +91,35 @@ impl DmaChannel {
             2
         }
     }
-    /// C++ `transfers` ((uint32)cntL + 1).
-    pub fn transfers(&self) -> u32 {
-        u32::from(self.cnt_l) + 1
+    /// Hardware-accurate transfer count.
+    ///
+    /// GBATEK (Nocash) + mGBA `dma.c`: the word-count register specifies the
+    /// NUMBER of data units to transfer (not number-minus-one); a count of
+    /// zero means "maximum length":
+    ///   - channels 0-2: `CNT_L & 0x3FFF`, and 0 -> 0x4000 (16384)
+    ///   - channel 3:    full 16-bit `CNT_L`, and 0 -> 0x10000 (65536)
+    ///
+    /// The previous `(cntL + 1)` was a hardware off-by-one that wrote one
+    /// extra unit per DMA, corrupting e.g. Crash Bandicoot XS' palette and
+    /// EWRAM source window (verified vs GBATEK + mGBA source, 2026-12-14).
+    /// NOTE: this intentionally deviates from the C++ reference (which still
+    /// uses `cntL + 1`) until the reference is corrected too.
+    pub fn transfers(&self, channel: usize) -> u32 {
+        let raw = u32::from(self.cnt_l);
+        if channel == 3 {
+            if raw == 0 {
+                0x10000
+            } else {
+                raw
+            }
+        } else {
+            let c = raw & 0x3FFF;
+            if c == 0 {
+                0x4000
+            } else {
+                c
+            }
+        }
     }
 }
 
