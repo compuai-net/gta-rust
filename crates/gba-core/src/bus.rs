@@ -220,6 +220,13 @@ pub struct Bus {
     /// DMA channels (C++ `Bus` owns `Dma dma_`; data-only in Rust -- the
     /// execution logic lives in the Bus methods, see dma.rs module docs).
     dma: Dma,
+    /// Re-entrancy guard bitmask: bit `c` set while channel `c` is running.
+    /// mGBA parity: mGBA serialises DMA through its timing scheduler (one
+    /// unit per event, `performingDMA` flag in dma.c), so a running channel
+    /// is NEVER re-entered by its own bus writes. Our drain-on-access design
+    /// must enforce the same invariant (see `dma_run_channel`). Transient
+    /// runtime state -- deliberately NOT part of savestates.
+    dma_running: u8,
     /// Timer block (C++ `Bus` owns `Timers timers_` with a `Bus*` backref;
     /// the Rust tick loop lives in `Bus::step_timers` for the same reason).
     timers: Timers,
@@ -271,6 +278,7 @@ impl Bus {
             trace_fn: None,
             apu: None,
             dma: Dma::new(),
+            dma_running: 0,
             timers: Timers::new(),
             ppu_flags: 0,
             ppu_line: 0,
@@ -887,6 +895,19 @@ impl Bus {
         if !self.dma.ch[c].enabled() {
             return;
         }
+        // mGBA-parity re-entrancy guard (2026-12-14): a running channel is
+        // never re-entered. Without it, a sound-FIFO DMA with CNT_L=0
+        // (hardware-max 0x4000 units, dst range 0x040000A0..0x040100A0 --
+        // covering the whole DMA window) overflows its own destination,
+        // corrupts SAD/DAD/CNT_H with transfer data and re-arms `queued`
+        // via its own CNT_H writes; every subsequent write inside the range
+        // then drains the channel again -> unbounded nesting -> stack
+        // overflow (Zelda Minish Cap / Castlevania HoD GUI hang).
+        let run_bit = 1u8 << c;
+        if self.dma_running & run_bit != 0 {
+            return;
+        }
+        self.dma_running |= run_bit;
         self.dma.ch[c].queued = false; // before the copy: re-entrancy guard for drain()
 
         let n = self.dma.ch[c].transfers(c);
@@ -1000,6 +1021,7 @@ impl Bus {
         // busy bit is never observable for them; deferred transfers keep
         // enable set until the event. The onRead routing above serves the
         // LIVE state (Step 10c lesson).
+        self.dma_running &= !run_bit;
     }
 
     /// C++ `Dma::onRead` -- returns the LIVE register state (the busy bit;
@@ -1529,5 +1551,71 @@ mod palette_byte_tests {
         let mut b = Bus::new();
         b.palette_mut()[0] = 0x03e0;
         assert_eq!(b.read16(0x0500_0000, 0, false), 0x03e0);
+    }
+}
+
+#[cfg(test)]
+mod dma_reentrancy_tests {
+    use super::Bus;
+
+    /// Regression (Zelda Minish Cap / Castlevania HoD GUI-Hang, 2026-12-14):
+    /// Ein Sound-FIFO-DMA mit CNT_L=0 (hardware-max 0x4000 Units), special
+    /// Timing + Repeat und dst=0x040000A0 ueberstroemt bei jedem Lauf seinen
+    /// eigenen Zielbereich (64 KB: 0x040000A0..0x040100A0) durch das DMA-
+    /// Register-Fenster und corruptiert SAD/DAD/CNT_H mit Transferdaten.
+    /// Vor dem Fix: die eigenen CNT_H-Writes re-armen `queued`, jeder weitere
+    /// Write in der Range laesst den Kanal per dma_drain wieder NICHT
+    /// abschliessen -> unendliche verschachtelte dma_run_channel-Aufrufe ->
+    /// Stack-Overflow (SIGSEGV). mGBA serialisiert DMA ueber den Timing-
+    /// Scheduler (performingDMA), ein laufender Kanal wird nie re-betreten.
+    /// Der dma_running-Mask-Guard stellt dieselbe Invariante her.
+    #[test]
+    fn drain_does_not_reenter_running_channel() {
+        let mut b = Bus::new();
+        // Quelldaten in WRAM (bit15=0, damit corruptierte CNT_H-Writes keine
+        // Enable-Flanken ausloesen -- isoliert den Re-Entrancy-Pfad).
+        for i in 0..64u32 {
+            b.write32(0x0200_0000 + i * 4, 0x5A5A_0000 | i, 0);
+        }
+        // Kanal 1 wie im Zelda-Hang-Log gearnmt:
+        // SAD1=0x02000000, DAD1=0x040000A0 (APU-FIFO), CNT_L1=0 (max),
+        // CNT_H1=0xB600 (enable | timing=3 special | repeat | 32-bit).
+        b.write32(0x0400_00BC, 0x0200_0000, 0); // SAD1
+        b.write32(0x0400_00C0, 0x0400_00A0, 0); // DAD1
+        b.write16(0x0400_00C4, 0x0000, 0); // CNT_L1 = 0 -> max 0x4000
+        b.write16(0x0400_00C6, 0xB600, 0); // CNT_H1 -> queued (timing=3)
+        assert!(b.dma.ch[1].queued, "special-timing arm queues the channel");
+
+        // Drain-Trigger: ein Write inside [0x040000A0, 0x040100A0).
+        // PRE-FIX: verschachtelte Re-Entrancy -> Stack-Overflow (Test crasht).
+        // POST-FIX: Kanal laeuft genau einmal, der Write kommt durch.
+        b.write32(0x0400_00F0, 0x1234, 0);
+
+        // Der Lauf hat stattgefunden: die 64KB-Überstromung hat DAD1 selbst
+        // mit Transferdatum Ueberschrieben (Unit 8 = 0x5A5A0008 bei dst 0xC0).
+        assert_eq!(b.dma.ch[1].dad, 0x5A5A_0008, "overflow copy reached own DAD reg");
+        // Guard sauber zurueckgesetzt und Kanal tot (corruptiertes CNT_H
+        // hat Enable-Bit 0).
+        assert_eq!(b.dma_running, 0, "re-entrancy guard leaves no residue");
+        assert!(!b.dma.ch[1].enabled(), "channel disabled after corrupted CNT_H");
+    }
+
+    /// Ein zweiter Drain-Trigger nach dem ersten Lauf darf den toten Kanal
+    /// nicht reanimieren (enabled=0 -> dma_run_channel early-return).
+    #[test]
+    fn dead_channel_not_re_drained() {
+        let mut b = Bus::new();
+        for i in 0..64u32 {
+            b.write32(0x0200_0000 + i * 4, 0x5A5A_0000 | i, 0);
+        }
+        b.write32(0x0400_00BC, 0x0200_0000, 0);
+        b.write32(0x0400_00C0, 0x0400_00A0, 0);
+        b.write16(0x0400_00C4, 0x0000, 0);
+        b.write16(0x0400_00C6, 0xB600, 0);
+        b.write32(0x0400_00F0, 0x1234, 0); // erster Lauf (Ueberstromung)
+        let dad_after_first = b.dma.ch[1].dad;
+        b.write32(0x0400_00F0, 0x5678, 0); // zweiter Trigger
+        assert_eq!(b.dma.ch[1].dad, dad_after_first, "dead channel stays dead");
+        assert_eq!(b.dma_running, 0);
     }
 }
