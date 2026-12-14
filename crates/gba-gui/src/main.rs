@@ -31,7 +31,7 @@
 //!   through the real SDL event queue, so the FFI event-parse path (which
 //!   --press bypasses) is provable headless. Rust-only addition.
 //!
-//! Usage: gba_gui <rom.gba> [--scale N] [--frames N] [--screenshot PATH.ppm]
+//! Usage: gba_gui [rom.gba] [--scale N] [--frames N] [--screenshot PATH.ppm]
 //!                [--audio on|off] [--fast] [--throttle]
 //!                [--press A,B,UP] [--state PATH] [--inject-key 29,46]
 //!        --frames N runs exactly N frames then exits (headless verification
@@ -40,6 +40,7 @@ mod sdl;
 mod font;
 mod overlay;
 mod menubar;
+mod config;
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -215,6 +216,11 @@ struct Gui {
     rom_dir: String,
     rom_paths: Vec<String>,
     bios_path: String,
+    /// gba-emu.json persistence: where settings are stored, the loaded
+    /// audio setting, and the "nothing booted yet" launcher state.
+    cfg_path: String,
+    cfg_audio: bool,
+    no_rom: bool,
     /// Persistent top menu bar (menubar.rs): its texture + open/hover state.
     bar_tex: *mut sdl::SDL_Texture,
     bar: menubar::BarState,
@@ -500,6 +506,7 @@ impl Gui {
                             },
                         );
                     }
+                    self.save_config();
                     return;
                 }
                 sdl::SC_F1 => {
@@ -525,6 +532,7 @@ impl Gui {
                 }
                 sdl::SC_TAB => {
                     self.fast = !self.fast;
+                    self.save_config();
                     return;
                 }
                 sdl::SC_F8 => {
@@ -543,6 +551,7 @@ impl Gui {
                     if self.scale < 5 {
                         self.scale += 1;
                         self.resize_window();
+                        self.save_config();
                     }
                     return;
                 }
@@ -550,6 +559,7 @@ impl Gui {
                     if self.scale > 1 {
                         self.scale -= 1;
                         self.resize_window();
+                        self.save_config();
                     }
                     return;
                 }
@@ -630,18 +640,35 @@ impl Gui {
         match self.ov.screen {
             S::Off => {}
             S::Main => match sc {
-                sdl::SC_F2 | sdl::SC_ESCAPE => self.close_menu(),
+                sdl::SC_F2 | sdl::SC_ESCAPE => {
+                    if self.no_rom {
+                        self.quit = true;
+                    } else {
+                        self.close_menu();
+                    }
+                }
                 sdl::SC_UP | sdl::SC_W => self.menu_move(-1),
                 sdl::SC_DOWN | sdl::SC_S => self.menu_move(1),
                 sdl::SC_RETURN => self.menu_activate(),
                 _ => {}
             },
             S::RomList => match sc {
-                sdl::SC_F2 => self.close_menu(),
+                sdl::SC_F2 => {
+                    if self.no_rom {
+                        self.quit = true;
+                    } else {
+                        self.close_menu();
+                    }
+                }
                 sdl::SC_ESCAPE | sdl::SC_BACKSPACE => {
-                    self.ov.sel = 0;
-                    self.ov.scroll = 0;
-                    self.build_main_menu();
+                    if self.no_rom {
+                        // launcher: there is no game behind the menu
+                        self.quit = true;
+                    } else {
+                        self.ov.sel = 0;
+                        self.ov.scroll = 0;
+                        self.build_main_menu();
+                    }
                 }
                 sdl::SC_UP | sdl::SC_W => self.menu_move(-1),
                 sdl::SC_DOWN | sdl::SC_S => self.menu_move(1),
@@ -672,6 +699,7 @@ impl Gui {
                         if self.ov.bios_on { "BIOS ON -- Reload ROM to apply".to_string() }
                         else { "BIOS OFF -- Reload ROM to apply".to_string() };
                     self.build_main_menu();
+                    self.save_config();
                 }
             }
             2 => self.reload_rom(),
@@ -764,7 +792,12 @@ impl Gui {
         self.rom_name = base_name(rom_path);
         self.held = 0; // fresh machine has no key state
         self.frames_run = 0;
+        self.no_rom = false;
+        if self.state_path.is_empty() {
+            self.state_path = format!("{}.gstate", self.rom_path);
+        }
         self.close_menu();
+        self.save_config();
     }
 
     fn load_rom_selected(&mut self) {
@@ -805,6 +838,42 @@ impl Gui {
         drop(guard);
         drop(g);
         self.ov.status = format!("dump -> {}", path);
+    }
+
+    /// Persist the current settings to gba-emu.json. Headless --frames
+    /// verification runs never write (they must not touch user state).
+    fn save_config(&self) {
+        if self.frames_target > 0 {
+            return;
+        }
+        let c = config::Config {
+            rom: self.rom_path.clone(),
+            rom_dir: self.rom_dir.clone(),
+            bios: self.bios_path.clone(),
+            bios_on: self.ov.bios_on,
+            scale: self.scale,
+            fullscreen: self.fullscreen,
+            fast: self.fast,
+            audio: self.cfg_audio,
+        };
+        if let Err(e) = c.save(&self.cfg_path) {
+            eprintln!("gui: cannot write config '{}': {}", self.cfg_path, e);
+        }
+    }
+
+    /// First run without a ROM: open the ROM browser directly (falling
+    /// back to the main menu when the directory holds no *.gba).
+    fn open_launcher(&mut self) {
+        self.ov.sel = 0;
+        self.ov.scroll = 0;
+        self.ov.status.clear();
+        self.scan_roms();
+        if !matches!(self.ov.screen, overlay::Screen::RomList) {
+            self.build_main_menu();
+            if self.ov.status.is_empty() {
+                self.ov.status = "No ROM configured -- Load ROM...".to_string();
+            }
+        }
     }
 
     // --- persistent top menu bar -------------------------------------------
@@ -968,6 +1037,7 @@ impl Gui {
                 } else {
                     self.ov.bios_on = !self.ov.bios_on;
                     self.reload_rom();
+                    self.save_config();
                     eprintln!(
                         "gui: BIOS {} -- ROM reloaded",
                         if self.ov.bios_on { "ON" } else { "OFF" }
@@ -1008,18 +1078,24 @@ impl Gui {
                         if self.fullscreen { sdl::SDL_WINDOW_FULLSCREEN } else { 0 },
                     );
                 }
+                self.save_config();
             }
-            A::Fast => self.fast = !self.fast,
+            A::Fast => {
+                self.fast = !self.fast;
+                self.save_config();
+            }
             A::ScaleUp => {
                 if self.scale < 5 {
                     self.scale += 1;
                     self.resize_window();
+                    self.save_config();
                 }
             }
             A::ScaleDown => {
                 if self.scale > 1 {
                     self.scale -= 1;
                     self.resize_window();
+                    self.save_config();
                 }
             }
             A::Help => self.open_menu(),
@@ -1063,7 +1139,7 @@ fn base_name(p: &str) -> String {
 
 fn usage() {
     eprintln!(
-        "usage: gba_gui <rom.gba> [options]\n\
+        "usage: gba_gui [rom.gba] [options]\n\
          \x20 --scale N          integer window scale 1..5 (default 3)\n\
          \x20 --frames N         run exactly N frames then exit (headless mode)\n\
          \x20 --screenshot PATH  write a 240x160 PPM screenshot at exit (and F8)\n\
@@ -1077,6 +1153,11 @@ fn usage() {
          \x20 --menubar-shot PATH  write a 240x172 PPM (bar+game) at exit\n\
          \x20 --bios PATH        real GBA BIOS (emibios); menu can toggle+reload\n\
          \x20 --romdir PATH      ROM-browser directory (default: the ROM\'s dir)\n\
+         \x20 --config PATH      settings file (default: gba-emu.json next to the exe)\n\
+         \x20 NO ARGUMENTS: the GUI opens from gba-emu.json (last ROM, BIOS toggle,\n\
+         \x20 window scale, fullscreen, speed, audio). With no ROM configured a ROM\n\
+         \x20 browser opens. Every change (ROM, BIOS, scale, fullscreen, speed) and\n\
+         \x20 the clean exit are saved back to the config file.\n\
          \x20 A persistent TOP MENU BAR (File/Debug/View/Help) sits above the\n         \x20 game view: mouse-clickable, arrows/Enter navigate, Esc closes.\n         \x20 F2 also opens the full in-window menu (ROM, BIOS, debugger).\n"
     );
 }
@@ -1112,6 +1193,7 @@ fn run() {
     let mut rom_dir = String::new();
     let mut menubar_shot = String::new();
     let mut inject_clicks: Vec<(i32, i32)> = Vec::new();
+    let mut config_arg = String::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -1180,6 +1262,8 @@ fn run() {
             rom_dir = next!("--romdir");
         } else if a == "--state" {
             state_path = next!("--state");
+        } else if a == "--config" {
+            config_arg = next!("--config");
         } else if !a.is_empty() && !a.starts_with('-') {
             rom_path = a;
         } else {
@@ -1189,11 +1273,44 @@ fn run() {
         }
         i += 1;
     }
-    if rom_path.is_empty() {
-        eprintln!("gui: a ROM path is required");
-        usage();
-        std::process::exit(2);
+    // --- gba-emu.json: settings persistence ---------------------------------
+    // No arguments -> open from the config (last ROM, BIOS, window scale,
+    // fullscreen, speed, audio). Command line always wins over the config.
+    let config_path = if !config_arg.is_empty() {
+        config_arg
+    } else {
+        config::Config::default_path()
+    };
+    let (cfg, cfg_existed) = config::Config::load(&config_path);
+    if cfg_existed {
+        eprintln!("gui: config loaded <- {}", config_path);
     }
+    let bios_cli = !bios_path.is_empty();
+    if bios_path.is_empty() && !cfg.bios.is_empty() {
+        if std::path::Path::new(&cfg.bios).is_file() {
+            bios_path = cfg.bios.clone();
+        } else {
+            eprintln!("gui: config BIOS '{}' missing -- ignoring", cfg.bios);
+        }
+    }
+    if rom_path.is_empty() && !cfg.rom.is_empty() {
+        if std::path::Path::new(&cfg.rom).is_file() {
+            rom_path = cfg.rom.clone();
+            eprintln!("gui: ROM from config <- {}", rom_path);
+        } else {
+            eprintln!(
+                "gui: config ROM '{}' missing -- opening the ROM browser",
+                cfg.rom
+            );
+        }
+    }
+    let scale_cli = args.iter().any(|a| a == "--scale");
+    if !scale_cli {
+        scale = cfg.scale.clamp(1, 5);
+    }
+    fast = fast || cfg.fast;
+    let cfg_audio = cfg.audio;
+    let launcher = rom_path.is_empty();
 
     let t0 = std::time::Instant::now();
     // Boot the machine first (C++: gba_new + gba_load_rom before SDL).
@@ -1202,7 +1319,7 @@ fn run() {
     // Heap-allocate: Machine (PPU fb 153 KB + bus arrays) overflows the
     // 1 MiB Windows main-thread stack when constructed on the stack.
     let machine_mutex = Mutex::new(Box::new(Machine::new()));
-    {
+    if !launcher {
         let mut m = machine_mutex.lock().unwrap();
         if !bios_path.is_empty() && !m.load_bios(&bios_path) {
             eprintln!("gui: cannot load BIOS '{}'", bios_path);
@@ -1213,8 +1330,8 @@ fn run() {
             std::process::exit(1);
         }
     }
-    let rom_name = base_name(&rom_path);
-    if state_path.is_empty() {
+    let rom_name = if launcher { String::new() } else { base_name(&rom_path) };
+    if state_path.is_empty() && !launcher {
         state_path = format!("{}.gstate", rom_path);
     }
 
@@ -1237,7 +1354,11 @@ fn run() {
         let val = std::ffi::CString::new("0").unwrap(); // nearest filter
         sdl::SDL_SetHint(name.as_ptr(), val.as_ptr());
     }
-    let title = format!("gba_gui -- {}", rom_name);
+    let title = if rom_name.is_empty() {
+        "gba_gui".to_string()
+    } else {
+        format!("gba_gui -- {}", rom_name)
+    };
     let win = unsafe {
         let c = std::ffi::CString::new(title).unwrap();
         sdl::SDL_CreateWindow(
@@ -1256,6 +1377,9 @@ fn run() {
         );
         unsafe { sdl::SDL_Quit() };
         std::process::exit(2);
+    }
+    if cfg.fullscreen {
+        unsafe { sdl::SDL_SetWindowFullscreen(win, sdl::SDL_WINDOW_FULLSCREEN) };
     }
     let ren = unsafe { sdl::SDL_CreateRenderer(win, -1, sdl::SDL_RENDERER_SOFTWARE) };
     if ren.is_null() {
@@ -1303,15 +1427,19 @@ fn run() {
         std::process::exit(2);
     }
 
-    let rom_dir = if rom_dir.is_empty() {
+    let rom_dir = if !rom_dir.is_empty() {
+        rom_dir
+    } else if !cfg.rom_dir.is_empty() && std::path::Path::new(&cfg.rom_dir).is_dir() {
+        cfg.rom_dir.clone()
+    } else if !launcher {
         match rom_path.rfind('/') {
             Some(i) if i > 0 => rom_path[..i].to_string(),
             _ => ".".to_string(),
         }
     } else {
-        rom_dir
+        ".".to_string()
     };
-    let bios_on = !bios_path.is_empty();
+    let bios_on = !bios_path.is_empty() && (bios_cli || cfg.bios_on);
     let mut gui = Gui {
         machine: machine_mutex,
         ov: {
@@ -1323,6 +1451,9 @@ fn run() {
         rom_dir,
         rom_paths: Vec::new(),
         bios_path: bios_path.clone(),
+        cfg_path: config_path.clone(),
+        cfg_audio,
+        no_rom: launcher,
         bar_tex,
         bar: menubar::BarState::new(),
         win,
@@ -1338,7 +1469,7 @@ fn run() {
         fast,
         paused: false,
         quit: false,
-        fullscreen: false,
+        fullscreen: cfg.fullscreen,
         scale,
         rom_name,
         state_path,
@@ -1371,11 +1502,24 @@ fn run() {
         unsafe { sdl::SDL_PushEvent(&mut ev) };
     }
 
+    // No ROM (first run / config without ROM): open straight into the ROM
+    // browser; the machine stays un-booted until a ROM is picked.
+    if gui.no_rom {
+        gui.open_launcher();
+    }
+
     // Audio device: interactive defaults ON; --frames mode defaults OFF
     // (the dummy audio driver never calls back -- the manual pump proves
     // the drain path instead). --audio on|off forces either way.
     let frames_mode = frames_target > 0;
-    let want_device = audio_available && (if audio_force { audio_on } else { !frames_mode });
+    let want_device = audio_available
+        && (if audio_force {
+            audio_on
+        } else if frames_mode {
+            false
+        } else {
+            cfg_audio
+        });
     // Pointer to the Gui-owned machine mutex, for the audio callback. The
     // Gui is never moved after this point (only mutated through &mut).
     let machine_ptr: *const Mutex<Box<Machine>> = &gui.machine;
@@ -1450,6 +1594,16 @@ fn run() {
         if frames_mode && gui.frames_run >= gui.frames_target {
             break;
         }
+        if gui.no_rom && !gui.ov.is_open() {
+            // nothing to emulate: keep the browser in front of the user
+            gui.open_launcher();
+            gui.present_frame();
+            if frames_mode {
+                break;
+            }
+            unsafe { sdl::SDL_Delay(5); }
+            continue;
+        }
         if gui.ov.is_open() || gui.bar.is_open() {
             // Menu open: freeze emulation, draw the overlay / bar dropdown.
             // In headless --frames mode the menu itself IS the verified
@@ -1505,6 +1659,7 @@ fn run() {
     if !menubar_shot.is_empty() {
         gui.write_menubar_shot(&menubar_shot);
     }
+    gui.save_config();
     // Order matters: pause + close the device FIRST (guarantees the
     // callback never runs again), only then read and free the ctx.
     if gui.dev != 0 {
