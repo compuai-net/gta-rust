@@ -156,4 +156,77 @@ CASES = [
  "nop\nmovs r0, #0", None),
 (G["TH-SYS"],"swi_div","THUMB","raw",
  "movs r0, #100\nmovs r1, #7\nswi #6\nmovs r2, #14\ncmp r0, r2\nbne .Lf\nmovs r2, #2\ncmp r1, r2\nbne .Lf\nmovs r0, #0\nb .Ld\n.Lf: movs r0, #1\n.Ld:", None),
+# ---- ARM-ARITH extension (CMN: flags from Rn + operand2) ----
+(G["ARM-ARITH"],"cmn_z0","ARM","flag",
+ "mov r2, #0x100\nmov r3, #0x100\ncmn r2, r3", ("z",0)),
+(G["ARM-ARITH"],"cmn_carry","ARM","flag",
+ "ldr r2, =0x80000000\nldr r3, =0x80000000\ncmn r2, r3", ("c",1)),
+# ---- ARM-MUL extension (64-bit unsigned/signed accumulate) ----
+(G["ARM-MUL"],"umlal","ARM","raw",
+ "ldr r2, =0xFFFFFFFF\nldr r3, =0xFFFFFFFF\nmov r4, #0\nmov r5, #0\n"
+ "umlal r4, r5, r2, r3\nmov r0, #1\n"
+ "ldr r6, =1\ncmp r4, r6\nbne .Lf\n"
+ "ldr r6, =0xFFFFFFFE\ncmp r5, r6\nbne .Lf\n"
+ "mov r0, #0\n.Lf:", None),
+(G["ARM-MUL"],"smlal","ARM","raw",
+ "ldr r2, =0xFFFFFFFF\nldr r3, =0xFFFFFFFF\nmov r4, #0\nmov r5, #0\n"
+ "smlal r4, r5, r2, r3\nmov r0, #1\n"
+ "ldr r6, =1\ncmp r4, r6\nbne .Lf\n"
+ "mov r6, #0\ncmp r5, r6\nbne .Lf\n"
+ "mov r0, #0\n.Lf:", None),
+# ---- ARM-MEM extension (block transfer, swap, signed byte/halfword) ----
+(G["ARM-MEM"],"ldm_ia","ARM","cmp",
+ f"ldr r3, ={SCRATCH+0x60:#x}\nldr r2, =0xDEADBEEF\nstr r2, [r3]\n"
+ f"ldr r2, =0x12345678\nstr r2, [r3, #4]\nldmia r3, {{r4, r5}}\nmov r0, r4",
+ m32(0xDEADBEEF)),
+(G["ARM-MEM"],"stm_ia","ARM","cmp",
+ f"ldr r2, =0xAAAAAAAA\nldr r3, =0x55555555\nldr r4, ={SCRATCH+0x68:#x}\n"
+ f"stmia r4!, {{r2, r3}}\nldr r5, ={SCRATCH+0x68:#x}\nldr r0, [r5]",
+ m32(0xAAAAAAAA)),
+# STMDB/LDMDB gold derived from mGBA src/gba/memory.c (GBAStoreMultiple/GBALoadMultiple,
+# hardware-validated): the register list maps ascending reg# -> ascending address
+# (LOWEST register at LOWEST address) in EVERY direction; the DB block starts at
+# Rn - 4*n and the writeback value is Rn - 4*n.
+(G["ARM-MEM"],"stm_db","ARM","cmp",
+ f"ldr r3, ={SCRATCH+0x90:#x}\nldr r2, =0xAAAAAAAA\nldr r4, =0x55555555\n"
+ f"stmdb r3!, {{r2, r4}}\nldr r0, [r3]",
+ m32(0xAAAAAAAA)),
+(G["ARM-MEM"],"ldm_db","ARM","cmp",
+ f"ldr r3, ={SCRATCH+0x90:#x}\n"
+ f"ldr r5, ={SCRATCH+0x8C:#x}\nldr r6, =0xAAAAAAAA\nstr r6, [r5]\n"
+ f"ldr r5, ={SCRATCH+0x88:#x}\nldr r6, =0x55555555\nstr r6, [r5]\n"
+ f"ldmdb r3, {{r2, r4}}\nmov r0, r2",
+ m32(0x55555555)),
+(G["ARM-MEM"],"swp","ARM","cmp",
+ f"ldr r3, ={SCRATCH+0x70:#x}\nldr r2, =0x11111111\nstr r2, [r3]\n"
+ f"ldr r2, =0x22222222\nswp r4, r2, [r3]\nldr r0, [r3]",
+ m32(0x22222222)),
+(G["ARM-MEM"],"swpb","ARM","cmp",
+ f"ldr r3, ={SCRATCH+0x74:#x}\nmov r2, #0xAB\nstrb r2, [r3]\n"
+ f"mov r2, #0x77\nswpb r4, r2, [r3]\nldrb r0, [r3]",
+ m32(0x77)),
+(G["ARM-MEM"],"ldrsb","ARM","cmp",
+ f"ldr r3, ={SCRATCH+0x78:#x}\nmov r2, #0x80\nstrb r2, [r3]\nldrsb r0, [r3]",
+ m32(0xFFFFFF80)),
+(G["ARM-MEM"],"ldrsh","ARM","cmp",
+ f"ldr r3, ={SCRATCH+0x7C:#x}\nmov r2, #0x8000\nstrh r2, [r3]\nldrsh r0, [r3]",
+ m32(0xFFFF8000)),
+# ---- ARM-BR extension (unsigned/signed cond branches, BLX register) ----
+(G["ARM-BR"],"bhi_taken","ARM","raw",
+ "mov r2, #5\ncmp r2, #3\nbhi .Lok\nmov r0, #1\nb .Ld\n.Lok: mov r0, #0\n.Ld:", None),
+(G["ARM-BR"],"blo_taken","ARM","raw",
+ "mov r2, #3\ncmp r2, #5\nblo .Lok\nmov r0, #1\nb .Ld\n.Lok: mov r0, #0\n.Ld:", None),
+(G["ARM-BR"],"bge_taken","ARM","raw",
+ "mov r2, #5\nmov r3, #3\ncmp r2, r3\nbge .Lok\nmov r0, #1\nb .Ld\n.Lok: mov r0, #0\n.Ld:", None),
+(G["ARM-BR"],"blx_reg","ARM","raw",
+ "mov r0, #1\nadd r5, pc, #4\nblx r5\nb .Ld\n.Lstub: mov r0, #0\nbx lr\n.Ld:", None),
+# ---- TH-MEM extension (SP-relative LDR/STR, generic STMIA) ----
+(G["TH-MEM"],"sp_rel","THUMB","cmp",
+ "movs r2, #0x5A\nstr r2, [sp, #8]\nldr r0, [sp, #8]",
+ m32(0x5A)),
+(G["TH-MEM"],"stmia_thumb","THUMB","cmp",
+ f"ldr r2, =0xAAAAAAAA\nldr r3, =0x55555555\nldr r4, ={SCRATCH+0x130:#x}\n"
+ f"stmia r4!, {{r2, r3}}\nldr r5, ={SCRATCH+0x130:#x}\nldr r0, [r5]",
+ m32(0xAAAAAAAA)),
+
 ]
