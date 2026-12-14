@@ -1660,6 +1660,27 @@ fn run() {
         gui.write_menubar_shot(&menubar_shot);
     }
     gui.save_config();
+    // Step 11 parity: the CLI writes the cart .sav on clean exit (driver.rs).
+    // The GUI must flush the cart media too, or every in-game save is
+    // silently lost when the window closes -- the "corrupt/empty save"
+    // symptom users hit when playing through the GUI.
+    {
+        let mut m = gui.machine.lock().unwrap();
+        if m.flush_sav() {
+            eprintln!(
+                "gui: wrote cart save -> {} ({})",
+                m.sav_path,
+                m.bus.cart_save().media().name()
+            );
+        }
+        let (oob_w, oob_r) = m.bus.cart_save().eeprom_oob();
+        if oob_w + oob_r > 0 {
+            eprintln!(
+                "gui: warn: {} EEPROM write(s) / {} read(s) beyond 8 KiB",
+                oob_w, oob_r
+            );
+        }
+    }
     // Order matters: pause + close the device FIRST (guarantees the
     // callback never runs again), only then read and free the ctx.
     if gui.dev != 0 {

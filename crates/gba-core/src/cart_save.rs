@@ -142,6 +142,9 @@ pub struct CartSave {
     eep_resp: Vec<u8>, // pending read response (68 bits)
     eep_resp_pos: usize,
     eep_ready: bool,
+    // --- diagnostics: EEPROM accesses beyond 8 KiB ---
+    eeprom_oob_writes: u64,
+    eeprom_oob_reads: u64,
 }
 
 impl Default for CartSave {
@@ -178,6 +181,8 @@ impl CartSave {
             eep_resp: Vec::new(),
             eep_resp_pos: 0,
             eep_ready: false,
+            eeprom_oob_writes: 0,
+            eeprom_oob_reads: 0,
         }
     }
 
@@ -225,10 +230,14 @@ impl CartSave {
         }
         self.detected = true;
         if (0x0D00_0000..0x0E00_0000).contains(&addr) {
-            // DMA3 bitstream window: the chip is an EEPROM. 4K vs 8K cannot
-            // be told apart from a window access (GBATEK: no autodection)
-            // -> 4Kbit.
-            self.force_media(CartMedia::Eeprom4K, 0);
+            // DMA3 bitstream window: the chip is an EEPROM. mGBA's window
+            // autodetect (memory.c:990 "Detected EEPROM savegame") always
+            // initialises the full 64Kbit device (GBA_SIZE_EEPROM = 8192);
+            // a 4Kbit chip only ever addresses its low 512 bytes, so 8192
+            // is a safe superset. gta-rust used to force 512 here, which
+            // made every write past byte 511 of a 64Kbit game (Zelda,
+            // Pokemon, ...) silently vanish -> "corrupt" saves.
+            self.force_media(CartMedia::Eeprom8K, 0);
             return;
         }
         let off = addr & 0xFFFF;
@@ -574,7 +583,7 @@ impl CartSave {
                     // old row (no separate erase step needed).
                     let byte_idx = (self.eep_addr >> 3) as usize;
                     let bit_pos = 7 - (self.eep_addr & 7) as usize;
-                    if byte_idx < self.eeprom.len() {
+                    if self.eeprom_grow(byte_idx) {
                         let current = self.eeprom[byte_idx];
                         let new_val = if bit == 1 {
                             current | (1u8 << bit_pos)
@@ -583,6 +592,8 @@ impl CartSave {
                         };
                         self.eeprom[byte_idx] = new_val;
                         self.dirty = true;
+                    } else {
+                        self.eeprom_oob_writes += 1;
                     }
                     self.eep_addr = self.eep_addr.wrapping_add(1);
                 }
@@ -633,7 +644,7 @@ impl CartSave {
             let step = 63 - rbr;
             let byte_addr = ((self.eep_addr as u64 + step as u64) >> 3) as usize;
             let bit_pos = 7 - (step & 7) as usize;
-            if byte_addr < self.eeprom.len() {
+            if self.eeprom_grow(byte_addr) {
                 let data = self.eeprom[byte_addr];
                 let bit = (data >> bit_pos) & 1;
                 if rbr == 0 {
@@ -641,7 +652,9 @@ impl CartSave {
                 }
                 return bit as u16;
             } else {
-                // Beyond EEPROM bounds: return 1 (erased / all-ones).
+                // Beyond any GBA EEPROM device (> 8 KiB): return 1
+                // (erased / all-ones) and count the access.
+                self.eeprom_oob_reads += 1;
                 if rbr == 0 {
                     self.eep_state = EE_NULL;
                 }
@@ -751,6 +764,35 @@ impl CartSave {
         std::fs::write(path, &out).is_ok()
     }
 
+    /// Grow the EEPROM backing store on demand up to 8 KiB (the largest
+    /// GBA backup device). Returns false only for accesses beyond any
+    /// real device (> 8 KiB); those are counted, never silently lost.
+    /// Legacy 512-byte .sav files (written before the 64Kbit sniff fix)
+    /// self-heal: the first access past byte 511 grows the store and
+    /// preserves everything before it. Keeps `size` consistent so a
+    /// re-save writes a coherent header.
+    fn eeprom_grow(&mut self, byte_idx: usize) -> bool {
+        if byte_idx < self.eeprom.len() {
+            return true;
+        }
+        if self.eeprom.len() >= 8192 {
+            return false;
+        }
+        // 0x00 fill: gta-rust models EEPROM without erase-to-0xFF (see
+        // force_media's documented C++-parity decision); mGBA fills the
+        // grown region with 0xFF (savedata.c:502). Deviation is intentional
+        // and matches gta-rust's fresh-store semantics.
+        self.eeprom.resize(8192, 0x00);
+        self.size = self.eeprom.len() as u32;
+        true
+    }
+
+    /// Diagnostic: out-of-bounds EEPROM accesses (beyond 8 KiB). Always
+    /// 0 for real games; surfaced by the CLI/GUI warning + tests.
+    pub fn eeprom_oob(&self) -> (u64, u64) {
+        (self.eeprom_oob_writes, self.eeprom_oob_reads)
+    }
+
     // --- savestate (Step 12: GBASTATE payload; C++ savestate.cpp member impl) --
 
     /// C++ `CartSave::saveState` (field order 1:1, little-endian).
@@ -839,3 +881,91 @@ pub const K_SRAM_DEFAULT: u32 = 0x8000; // SRAM 32 KBytes
 pub const K_FLASH_DEFAULT: u32 = 0x10000; // 64 KBytes
 pub const K_FLASH_MAN: u8 = 0xBF;
 pub const K_FLASH_DEV: u8 = 0xD4;
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("gta_rust_savtest_{}_{}.sav", name, std::process::id()));
+        p
+    }
+
+    #[test]
+    fn sniff_eeprom_window_is_64kbit_8k() {
+        let mut cs = CartSave::new();
+        cs.sniff(0x0D00_0000);
+        assert_eq!(cs.media(), CartMedia::Eeprom8K);
+        assert_eq!(cs.size(), 8192);
+        assert_eq!(cs.eeprom.len(), 8192);
+    }
+
+    #[test]
+    fn eeprom_store_grows_past_512_preserving_data() {
+        // Pre-fix: a 4Kbit (512 B) store silently dropped every write past
+        // byte 511. The store must now grow to 8 KiB on demand, keeping
+        // `size` coherent so a re-save header stays consistent.
+        let mut cs = CartSave::new();
+        cs.force_media(CartMedia::Eeprom4K, 0);
+        assert_eq!(cs.eeprom.len(), 512);
+        // Pretend the bitstream machine is mid-write at bit-address 4800
+        // (byte 600, past the old 512 B limit) and program a bit.
+        cs.eep_state = EE_WRITE;
+        cs.eep_addr = 4800; // byte_idx = 600, bit_pos = 7
+        cs.eeprom_dma_write(1, 2); // write_size=2 -> data-bit branch, bit=1
+        assert_eq!(cs.eeprom.len(), 8192, "store must grow to 8 KiB");
+        assert_eq!(cs.eeprom[600], 0x80, "bit programmed at byte 600");
+        assert_eq!(cs.size, 8192, "size kept coherent after grow");
+        assert!(cs.dirty);
+        // Data before the growth point is preserved.
+        cs.eeprom[0] = 0xAB;
+        cs.eeprom_dma_write(1, 2); // eep_addr now 4801 -> byte 600, bit 6
+        assert_eq!(cs.eeprom[0], 0xAB, "earlier data preserved");
+    }
+
+    #[test]
+    fn eeprom_oob_counter_beyond_8k() {
+        let mut cs = CartSave::new();
+        cs.force_media(CartMedia::Eeprom8K, 0); // store already 8192
+        cs.eep_state = EE_WRITE;
+        cs.eep_addr = 70_000; // byte_idx = 8750 >= 8192 -> OOB
+        cs.eeprom_dma_write(1, 2);
+        let (w, r) = cs.eeprom_oob();
+        assert_eq!(w, 1);
+        assert_eq!(r, 0);
+    }
+
+    #[test]
+    fn legacy_gbasavv1_header_file_loads() {
+        // Regression: the self-describing GBASAVv1 format (magic + media +
+        // size) must keep loading -- it is the C++-parity .sav contract.
+        let path = tmp("legacy");
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"GBASAVv1");
+        legacy.push(1); // media = Sram
+        legacy.extend_from_slice(&[4, 0, 0, 0]); // size u32 LE = 4
+        legacy.extend_from_slice(&[0, 0, 0]); // reserved
+        legacy.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        std::fs::write(&path, &legacy).unwrap();
+        let mut cs = CartSave::new();
+        assert!(cs.load_file(path.to_str().unwrap()));
+        assert_eq!(cs.media(), CartMedia::Sram);
+        assert_eq!(cs.size(), 4);
+        assert_eq!(cs.read8(0x0E00_0000), 0xDE);
+        assert_eq!(cs.read8(0x0E00_0003), 0xEF);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bad_magic_file_rejected() {
+        // Parity with the C++ reference: a file without the GBASAVv1 magic
+        // is rejected (load_file -> false), never silently accepted.
+        let path = tmp("badmagic");
+        std::fs::write(&path, b"NOTASAVFILE!!!!").unwrap();
+        let mut cs = CartSave::new();
+        assert!(!cs.load_file(path.to_str().unwrap()));
+        std::fs::remove_file(&path).ok();
+    }
+}

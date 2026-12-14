@@ -187,12 +187,22 @@ fn test_bus_sram(ck: &mut Checks) {
         bus3.cart_save().media() == CartMedia::Flash,
         "write@0x2AAA sniffs Flash",
     );
-    // EEPROM window write sniffs Eeprom4K
+    // EEPROM window write sniffs the full 64Kbit device (8 KiB store).
+    // INTENTIONAL DEVIATION from the C++ reference (cart_save.cpp:70 forces
+    // Eeprom4K/512 B, the same bug gta-rust shipped with): the C++ ref is
+    // retired; ground truth is mGBA. mGBA bounds EEPROM writes against
+    // GBA_SIZE_EEPROM (8192, savedata.c:536) and _ensureEeprom (savedata.c:
+    // 487) grows the 512 B autodetect store to 8 KiB on the first write
+    // past byte 511. A 4Kbit chip only ever addresses its low 512 bytes,
+    // so an 8 KiB store is a safe superset -- whereas forcing 512 B (as the
+    // C++ ref does) silently drops every write of a 64Kbit game (Zelda,
+    // Pokemon, ...), the "corrupt save" symptom. Same precedent as the DMA
+    // counter fix (mGBA dma.c + GBATEK over the C++ ref).
     let mut bus4 = Bus::new();
     bus4.write16(EEPWIN, 1, PC);
     ck.check(
-        bus4.cart_save().media() == CartMedia::Eeprom4K,
-        "EEP window write sniffs Eeprom4K",
+        bus4.cart_save().media() == CartMedia::Eeprom8K,
+        "EEP window write sniffs 64Kbit/8KiB (mGBA parity, deviates from C++ ref 512 B bug)",
     );
     ck.check(
         bus4.read16(EEPWIN, PC, false) == 1,
@@ -399,8 +409,8 @@ fn test_eeprom_bus_dma3(ck: &mut Checks) {
     }
     arm_dma3(&mut bus, 0x0200_0000, EEPWIN, ws.len() as u32); // DMA3 write request
     ck.check(
-        bus.cart_save().media() == CartMedia::Eeprom4K,
-        "DMA3 write sniffs Eeprom4K",
+        bus.cart_save().media() == CartMedia::Eeprom8K,
+        "DMA3 write sniffs 64Kbit/8KiB (mGBA parity, deviates from C++ ref 512 B bug)",
     );
     // Read request + response via a second DMA3 (src = window).
     let rs = eep_read_stream(6, 9);
@@ -626,4 +636,79 @@ fn cart_eeprom_savestate_midread_resume() {
         collected = (collected << 1) | u64::from(b);
     }
     assert_eq!(collected, pat, "mid-read savestate resume must reassemble the pattern");
+}
+
+/// End-to-end proof of the 64Kbit EEPROM fix (the "corrupt save" symptom).
+///
+/// A 64Kbit game (X24C64 / 9854) addresses 1024 rows x 8 bytes = 8 KiB with a
+/// 10-bit row address. The old window sniff forced Eeprom4K (512 B), so every
+/// DMA3 write past byte 511 was silently dropped -- the saved game came back
+/// truncated. mGBA ground truth (savedata.c:536 bounds writes against
+/// GBA_SIZE_EEPROM = 8192; _ensureEeprom, savedata.c:487, grows the 512 B
+/// autodetect store on demand) is now implemented.
+///
+/// This test drives the REAL Bus + DMA3 bitstream path with 10-bit addressing
+/// to row 100 (bytes 800..807, past the old 512 B limit), reads the pattern
+/// back, then round-trips the .sav through disk and re-verifies from a fresh
+/// CartSave -- proving the programmed region survives a restart. With the old
+/// 512 B store the read-back would mismatch (the reported symptom).
+#[test]
+fn eeprom_64kbit_row_beyond_512_end_to_end() {
+    // 10-bit row address (64Kbit / 9854), row 100 -> bytes 800..807.
+    let aw = 10u32;
+    let row = 100u32;
+    let pat: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    assert!(row * 8 >= 512, "test row must sit past the old 512 B limit");
+
+    // --- 1. Program row 100 through the real Bus + DMA3 bitstream path ---
+    let mut bus = Bus::new();
+    let ws = eep_write_stream(aw, row, pat); // 2 cmd + 10 addr + 64 data + 1 term = 77
+    assert_eq!(ws.len() as u32, 77, "10-bit write burst length");
+    for (i, &hw) in ws.iter().enumerate() {
+        bus.write16(0x0200_0000 + 2 * i as u32, hw, PC);
+    }
+    arm_dma3(&mut bus, 0x0200_0000, EEPWIN, ws.len() as u32);
+    assert_eq!(
+        bus.cart_save().media(),
+        CartMedia::Eeprom8K,
+        "EEP window sniff must initialise the 64Kbit/8KiB device"
+    );
+
+    // --- 2. Read row 100 back through DMA3; must equal the pattern ---
+    let rs = eep_read_stream(aw, row); // 2 cmd + 10 addr + 1 term = 13
+    assert_eq!(rs.len() as u32, 13, "10-bit read burst length");
+    for (i, &hw) in rs.iter().enumerate() {
+        bus.write16(0x0200_0100 + 2 * i as u32, hw, PC);
+    }
+    arm_dma3(&mut bus, 0x0200_0100, EEPWIN, rs.len() as u32);
+    arm_dma3(&mut bus, EEPWIN, 0x0200_0200, 68); // pull 68 response bits
+    let mut got = 0u64;
+    for i in 4..68 {
+        let hw = bus.read16(0x0200_0200 + 2 * i as u32, PC, false);
+        got = (got << 1) | u64::from(hw & 1);
+    }
+    assert_eq!(got, pat, "row 100 (byte 800+) must survive the DMA3 write path");
+
+    // --- 3. No out-of-bounds accesses: everything fit in 8 KiB ---
+    let (oob_w, oob_r) = bus.cart_save().eeprom_oob();
+    assert_eq!((oob_w, oob_r), (0, 0), "no OOB EEPROM accesses for row 100");
+
+    // --- 4. .sav round-trip through disk, re-verify from a fresh CartSave ---
+    assert!(bus.cart_save().dirty(), "EEPROM write must mark the cart dirty");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/.cart_eeprom64k_test.sav");
+    assert!(bus.cart_save().save_file(path), "save_file must succeed");
+    let mut cs2 = CartSave::new();
+    assert!(cs2.load_file(path), "load_file must succeed");
+    assert_eq!(cs2.media(), CartMedia::Eeprom8K, "reloaded media must be 64Kbit");
+    // Re-read row 100 from the reloaded store via the bitstream read path.
+    eep_push_stream(&mut cs2, &eep_read_stream(aw, row));
+    let mut got2 = 0u64;
+    for i in 0..68 {
+        let b = cs2.eeprom_dma_read() & 1;
+        if i >= 4 {
+            got2 = (got2 << 1) | u64::from(b);
+        }
+    }
+    assert_eq!(got2, pat, "pattern must survive a .sav disk round-trip (restart)");
+    std::fs::remove_file(path).ok();
 }

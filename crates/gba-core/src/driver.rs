@@ -473,6 +473,15 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
             eprintln!("sav: wrote {} (media={})", m.sav_path, res.save_media);
         }
     }
+    // Surface any out-of-bounds EEPROM accesses. Real games never trigger
+    // this; non-zero would mean save data was addressed beyond 8 KiB.
+    let (oob_w, oob_r) = m.bus.cart_save().eeprom_oob();
+    if oob_w + oob_r > 0 {
+        eprintln!(
+            "warn: {} EEPROM write(s) / {} read(s) beyond 8 KiB -- save data may be lost",
+            oob_w, oob_r
+        );
+    }
 
     // Framebuffer: the PPU's 240x160 RGB555 words (Step 06).
     res.fb = m.fb().to_vec();
