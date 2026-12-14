@@ -1225,7 +1225,10 @@ impl Bus {
         } else if is_io(a) {
             self.io_read8(a)
         } else if is_palette(a) {
-            (self.palette[((a & 0x3FE) >> 1) as usize] & 0xFF) as u8
+            {
+                let w = self.palette[((a & 0x3FE) >> 1) as usize];
+                if a & 1 != 0 { ((w >> 8) & 0xFF) as u8 } else { (w & 0xFF) as u8 }
+            }
         } else if is_vram(a) {
             self.vram[(a - 0x0600_0000) as usize]
         } else if is_oam(a) {
@@ -1477,5 +1480,47 @@ impl Bus {
             Some(a) => a.load_state(r),
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod palette_byte_tests {
+    use super::Bus;
+
+    /// Palette-RAM ist u16[0x200]; read8 muss korrektes Byte-Lane liefern
+    /// (gerade Adresse = Low-Byte, ungerade = High-Byte). Vor dem Fix gab
+    /// read8 fuer BEIDE Lanes das Low-Byte zurueck (CRash-Bandicoot-XS-Farbbug).
+    #[test]
+    fn palette_read8_byte_lanes() {
+        let mut b = Bus::new();
+        b.palette_mut()[0] = 0x03e0; // low=0xe0, high=0x03
+        assert_eq!(b.read8(0x0500_0000, 0, false), 0xe0, "even addr -> low byte");
+        assert_eq!(b.read8(0x0500_0001, 0, false), 0x03, "odd addr -> high byte");
+        // entry 1 (addr 0x05000002/3)
+        b.palette_mut()[1] = 0x1234;
+        assert_eq!(b.read8(0x0500_0002, 0, false), 0x34);
+        assert_eq!(b.read8(0x0500_0003, 0, false), 0x12);
+    }
+
+    /// write8 darf nur das adressierte Byte der 16-Bit-Eintrags aendern.
+    #[test]
+    fn palette_write8_byte_lanes() {
+        let mut b = Bus::new();
+        b.palette_mut()[0] = 0x0000;
+        b.write8(0x0500_0000, 0xe0, 0); // low byte
+        assert_eq!(b.palette_words()[0], 0x00e0);
+        b.write8(0x0500_0001, 0x03, 0); // high byte
+        assert_eq!(b.palette_words()[0], 0x03e0);
+        // read8 spiegelt write8
+        assert_eq!(b.read8(0x0500_0000, 0, false), 0xe0);
+        assert_eq!(b.read8(0x0500_0001, 0, false), 0x03);
+    }
+
+    /// read16 liefert das volle u16 (unverandert).
+    #[test]
+    fn palette_read16_whole() {
+        let mut b = Bus::new();
+        b.palette_mut()[0] = 0x03e0;
+        assert_eq!(b.read16(0x0500_0000, 0, false), 0x03e0);
     }
 }
