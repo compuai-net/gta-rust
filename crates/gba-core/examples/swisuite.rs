@@ -46,7 +46,7 @@ fn main() {
             i += 3;
         } else if f == "--scan" || f == "--single" || f == "--allcases" {
             i += 1;
-        } else if f == "--watch" || f == "--dumpmem" || f == "--cases" {
+        } else if f == "--watch" || f == "--dumpmem" || f == "--cases" || f == "--casewatch" {
             i += 2;
         } else {
             rom = a[i].clone();
@@ -85,6 +85,26 @@ fn main() {
                     println!("frame {f}: magic={magic:08x} summary={sp}/{st_} n_cases={nc}");
                     last = cur;
                 }
+            }
+        }
+        return;
+    }
+
+    // --casewatch <max_frames>: per-frame len+pass of case records 0..19 --
+    // shows whether a record is complete when written or wiped later.
+    if let Some(pos) = a.iter().position(|x| x == "--casewatch") {
+        if pos + 1 < a.len() {
+            let max_frames: u64 = a[pos + 1].parse().unwrap_or(60);
+            for f in 1..=max_frames {
+                m.run_to_cycle(f * FRAME, 0);
+                let nc = m.bus.read32(N_CASES, 0x0800_0000, false);
+                let mut lens = String::new();
+                for i in 0..20 {
+                    let ln = m.bus.read32(STATE_BASE + i * 20 + 4, 0x0800_0000, false);
+                    let pw = m.bus.read8(STATE_BASE + i * 20 + 16, 0x0800_0000, false);
+                    lens.push_str(&format!(" {}({})", ln, pw));
+                }
+                println!("f={} n_cases={}{}", f, nc, lens);
             }
         }
         return;
