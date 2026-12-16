@@ -90,6 +90,9 @@ pub struct Result {
     pub save_media: String,
     pub save_written: bool,
     pub real_seconds: f64,
+    /// Number of failed self-checking test cases (opcode ROMs store
+    /// this in STATE+0x14). Non-zero => the CLI/GUI should report failure.
+    pub case_fail_count: u32,
 }
 
 fn base_name(p: &str) -> String {
@@ -493,6 +496,21 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     res.cycles = cycles;
     res.frames = res.cycles / K_FRAME_CYCLES;
     res.real_seconds = real_seconds;
+    // Self-checking opcode ROMs: surface the ROM verdict (STATE+0x14
+    // fail_count) so the CLI/GUI can exit non-zero when cases failed.
+    // 0x02000300 is the opcode-test STATE base; a non-opcode ROM leaves
+    // this word at whatever the game wrote (harmless: only the CLI/GUI
+    // opt-in check reads it, and real games never write 0x02000300).
+    {
+        const STATE: u32 = 0x0200_0300;
+        let num = m.bus.read32(STATE, 0, false);
+        // Only treat it as a verdict when the ROM claims >0 cases and a
+        // plausible fail count; avoids misreading a real game's EWRAM.
+        let fail = m.bus.read32(STATE + 0x14, 0, false);
+        if num > 0 && num <= 0x10000 && fail <= num {
+            res.case_fail_count = fail;
+        }
+    }
     rc
 }
 

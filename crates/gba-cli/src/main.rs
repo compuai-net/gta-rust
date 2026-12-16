@@ -232,6 +232,14 @@ fn real_main() {
     if rc != 0 {
         std::process::exit(rc);
     }
+    // Self-checking test ROMs (opcode suite, save round-trip): the ROM
+    // stores its verdict in EWRAM; surface failures as a non-zero exit
+    // so CI/scripts see an honest pass/fail. A real game never writes
+    // the opcode STATE word, so this is a no-op for games.
+    if res.case_fail_count > 0 {
+        eprintln!("error: {} self-check case(s) FAILED", res.case_fail_count);
+        std::process::exit(1);
+    }
 
     if !png_path.is_empty() && !write_png(&png_path, &res.fb) {
         eprintln!("error: cannot write PNG '{}'", png_path);
