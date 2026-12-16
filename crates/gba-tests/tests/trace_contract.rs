@@ -32,8 +32,11 @@ fn golden(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("golden")
         .join(name);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("golden {} missing: {e}", path.display()))
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("golden {} missing: {e}", path.display()));
+    // EOL-normalised: goldens are committed LF-only, but a checkout with
+    // core.autocrlf=true may hand us CRLF; compare logical line content.
+    text.replace("\r\n", "\n")
 }
 
 /// Reproduces the gba.cpp trace plumbing: header + MEM/MMIO classification
@@ -80,8 +83,8 @@ fn mem_mmio_trace_matches_golden() {
 
     assert_eq!(
         out,
-        golden("dummy_trace.log"),
-        "MEM/MMIO trace must be byte-identical to the C++ golden"
+        golden("dummy_trace.log").as_str(),
+        "MEM/MMIO trace must be byte-identical to the C++ golden (EOL-normalised)"
     );
 }
 

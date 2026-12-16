@@ -1167,7 +1167,7 @@ fn main() {
     // temporaries blow past the 1 MiB Windows main-thread stack, so the
     // whole GUI runs on a thread with a 16 MiB stack.
     let child = std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
+        .stack_size(256 * 1024 * 1024)
         .spawn(run)
         .expect("gui: cannot spawn main thread");
     match child.join() {

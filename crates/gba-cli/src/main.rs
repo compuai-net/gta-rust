@@ -127,7 +127,21 @@ fn parse_u32(what: &str, s: &str) -> u32 {
     }
 }
 
+/// Big-stack wrapper: the emulator frame loop recurses deeper than the
+/// default 1 MiB Windows thread stack (Zelda/Yoshi/Castlevania all died
+/// with a stack overflow on this box), so run main() on a 256 MiB thread.
 fn main() {
+    let child = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("spawn big-stack thread");
+    match child.join() {
+        Ok(()) => {}
+        Err(_) => std::process::exit(101),
+    }
+}
+
+fn real_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = Config::default();
     let mut have_rom = false;
