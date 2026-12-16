@@ -1,9 +1,9 @@
-//! zeldatimeline — phase-map probe: per-window pc histogram + park/SWI/DISPCNT state.
+﻿//! zeldatimeline â€” phase-map probe: per-window pc histogram + park/SWI/DISPCNT state.
 //! usage: zeldatimeline <rom> [total_steps] [window_steps]
 use gba_core::machine::{Machine, SavOpts};
 use std::collections::HashMap;
 
-fn main() {
+fn real_main() {
     let args: Vec<String> = std::env::args().collect();
     let rom = args
         .get(1)
@@ -117,4 +117,9 @@ fn main() {
         lcd_on_at,
         &sv[..sv.len().min(10)]
     );
+
+}
+fn main() {
+    let child = std::thread::Builder::new().stack_size(256 * 1024 * 1024).spawn(real_main).expect("spawn big-stack thread");
+    match child.join() { Ok(()) => {} Err(_) => std::process::exit(101) }
 }

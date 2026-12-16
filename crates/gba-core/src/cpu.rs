@@ -1,4 +1,4 @@
-//! cpu.rs -- ARM7TDMI CPU state + ARM-mode and Thumb-mode interpreters.
+﻿//! cpu.rs -- ARM7TDMI CPU state + ARM-mode and Thumb-mode interpreters.
 //!
 //! Rust rewrite of gba-emulator/src/core/cpu.{hpp,cpp} (Phase 3.1). Every
 //! integer operation, flag rule and cycle count mirrors the C++ reference 1:1
@@ -468,6 +468,26 @@ impl Cpu {
         if self.halted {
             let ie = bus.read16(0x0400_0200, self.r[15], false);
             let iflg = bus.read16(0x0400_0202, self.r[15], false);
+            // emibios VBlankIntrWait polls the pending flag directly -- it does
+            // NOT require IE. While an IntrWait is parked, record the matching
+            // pending bit into intr_flag_word and wake, WITHOUT dispatching an
+            // IRQ handler (IE may be 0; the SVC-shim return contract needs the
+            // gate to consume the flag, not poll_irq). The resume gate at the
+            // top of step() then runs intr_wait_check and returns to the ROM.
+            if self.intr_wait_active {
+                let m = self.intr_wait_mask;
+                self.intr_flag_word |= (iflg & m) as u16;
+                if (self.intr_flag_word & m) != 0 {
+                    // Woken IE-independently. Return a halt slice; the next
+                    // step()'s resume gate runs intr_wait_check and returns
+                    // to the ROM (r0 = matched, r3 = 0). Do NOT fall through
+                    // to the (ie & iflg) re-halt below (IE may be 0).
+                    self.halted = false;
+                    const K_HALT_SLICE: u32 = 1232;
+                    self.cycles += K_HALT_SLICE as u64;
+                    return K_HALT_SLICE;
+                }
+            }
             if halt_debug() {
                 eprintln!(
                     "[halt] ie=0x{:02x} if=0x{:02x} wake={}",
