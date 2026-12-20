@@ -726,13 +726,31 @@ impl Apu {
                 while self.ch1.sweep_acc >= 65536 {
                     self.ch1.sweep_acc -= 65536;
                     let f = self.ch1.freq as u32;
-                    let delta = f >> self.ch1.sweep_shift;
-                    let nf = if self.ch1.sweep_dir != 0 {
-                        f.saturating_sub(delta)
+                    // GBATEK: shift 0 disables the sweep (delta 0).
+                    let delta = if self.ch1.sweep_shift == 0 {
+                        0
                     } else {
-                        (f + delta).min(2047)
+                        f >> self.ch1.sweep_shift
                     };
-                    self.ch1.set_freq(nf as u16);
+                    let (nf, overflow) = if self.ch1.sweep_dir != 0 {
+                        // down: f - delta underflows below 0 -> channel off
+                        if delta > f {
+                            (f, true)
+                        } else {
+                            (f - delta, false)
+                        }
+                    } else if f + delta > 2047 {
+                        // up: result above 2047 -> channel off (overflow)
+                        (f, true)
+                    } else {
+                        (f + delta, false)
+                    };
+                    if overflow {
+                        self.ch1.off = true;
+                        self.on_flags &= !0x1;
+                    } else {
+                        self.ch1.set_freq(nf as u16);
+                    }
                 }
             }
             self.ch1.phase = (self.ch1.phase + self.ch1.tone_inc) & 0xFFFF;
