@@ -316,13 +316,14 @@ fn psg_ch1_tone_duty() {
     let mut prev = -1;
     for _ in 0..3750 {
         let v = h.sample_tick();
+        // Bipolar output (GBATEK): high phase -> +2730, low phase -> -2730.
         assert!(
-            v == 0 || v == 2730,
-            "CH1 50% duty @ vol 15: output is 0 or 2730"
+            v == 2730 || v == -2730,
+            "CH1 50% duty @ vol 15: bipolar output -2730/+2730"
         );
         if v == 2730 {
             highs += 1;
-            if prev == 0 {
+            if prev == -2730 {
                 edges += 1;
             }
         }
@@ -368,10 +369,10 @@ fn psg_ch2_tone() {
     let mut prev = -1;
     for _ in 0..5625 {
         let v = h.sample_tick();
-        assert!(v == 0 || v == 2730, "CH2: output is 0 or 2730");
+        assert!(v == 2730 || v == -2730, "CH2: bipolar output -2730/+2730");
         if v == 2730 {
             highs += 1;
-            if prev == 0 {
+            if prev == -2730 {
                 edges += 1;
             }
         }
@@ -509,10 +510,10 @@ fn psg_ch3_wave() {
     let mut prev = -1;
     for _ in 0..4690 {
         let v = h.sample_tick();
-        assert!(v == 0 || v == 2730, "CH3 F0 wave: output is 0 or 2730");
+        assert!(v == 2730 || v == -2730, "CH3 F0 wave: bipolar output -2730/+2730");
         if v == 2730 {
             highs += 1;
-            if prev == 0 {
+            if prev == -2730 {
                 edges += 1;
             }
         }
@@ -548,7 +549,7 @@ fn psg_ch4_noise() {
     let mut first = [0i16; 300];
     for i in 0..1000 {
         let v = h.sample_tick();
-        assert!(v == 0 || v == 2730, "CH4 noise: output is 0 or 2730");
+        assert!(v == 2730 || v == -2730, "CH4 noise: bipolar output -2730/+2730");
         if v == 2730 {
             highs += 1;
         } else {

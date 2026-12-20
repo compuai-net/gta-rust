@@ -844,7 +844,9 @@ impl Apu {
         let vol_r = (self.snd_cnt_l & 7) as i32;
         let vol_l = ((self.snd_cnt_l >> 4) & 7) as i32;
 
-        // CH1/CH2: square (0/1) x envelope volume (0-15).
+        // CH1/CH2: square output is BIPOLAR (GBATEK): high -> +vol, low -> -vol
+        // (unipolar 0/+vol here produced a large DC offset and a
+        // sinusoid-like tone -- the Crash "blockiger Ton" report).
         let tone_level = |t: &PsgTone| -> i32 {
             if !t.started || t.off {
                 return 0;
@@ -853,7 +855,7 @@ impl Apu {
             if high {
                 t.env.vol as i32
             } else {
-                0
+                -(t.env.vol as i32)
             }
         };
         // CH3: wave digit (0-15) x NR32 volume factor.
@@ -870,20 +872,24 @@ impl Apu {
                     _ => 25,
                 }
             };
-            ch3_level = digit * pct / 100; // 0..15
+            // CH3 wave output is BIPOLAR: digit 0..15 -> -(8..8) (centre 7.5).
+            ch3_level = (digit * 2 - 15) * pct / 100; // -15..15
         }
         // CH4: noise (0/1) x envelope volume (0-15).
+        // CH4 noise output is BIPOLAR too: 0 -> +vol, 1 -> -vol.
         let ch4_level = if self.ch4.started && !self.ch4.off {
             if self.ch4.noise_out != 0 {
-                self.ch4.env.vol as i32
+                -(self.ch4.env.vol as i32)
             } else {
-                0
+                self.ch4.env.vol as i32
             }
         } else {
             0
         };
 
-        // level(0..15) -> +/-128 domain, then PSG volume + master volume/pan.
+        // level(-15..15) -> +/-128 domain (level 0 = centre, silent),
+        // then PSG volume + master volume/pan.  Integer chain, truncating;
+        // keep the sign: -15 -> -128, +15 -> +128 (was unsigned before).
         let contrib = |level: i32, en_r: i32, en_l: i32| -> i32 {
             if en_r == 0 && en_l == 0 {
                 return 0;
@@ -892,8 +898,8 @@ impl Apu {
             if vol == 0 {
                 return 0;
             }
-            // 128 * level/15 * psgPct/100 * vol/7 (integer chain, truncating).
-            (128 * level / 15) * psg_pct / 100 * vol / 7
+            let scaled = (128 * level).abs() / 15 * psg_pct / 100 * vol / 7;
+            if level < 0 { -scaled } else { scaled }
         };
 
         // Pan bits: CH1 R=8/L=12, CH2 R=9/L=13, CH3 R=10/L=14, CH4 R=11/L=15.
