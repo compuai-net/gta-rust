@@ -32,6 +32,7 @@ fn usage() {
          \x20     --trace <path>    write access/instruction trace log\n\
          \x20     --png <path>      write framebuffer as 240x160 PNG\n\
          \x20     --wav <path>      write audio ring as 48 kHz mono 16-bit WAV\n\
+         \x20     --wav-full         with --wav: record the whole run, not only the last 2 s\n\"
          \x20     --sav <path>      cartridge save file (default <rom>.sav)   [Step 11]\n\
          \x20     --sav-state <p>   alias of --sav\n\
          \x20     --save <media>    force save media: sram/flash/eeprom4k/\n\
@@ -185,6 +186,8 @@ fn real_main() {
             png_path = need!("--png");
         } else if a == "--wav" {
             wav_path = need!("--wav");
+        } else if a == "--wav-full" {
+            cfg.wav_full = true;
         } else if a == "--sav" || a == "--sav-state" {
             cfg.sav_path = need!(a);
         } else if a == "--save" {

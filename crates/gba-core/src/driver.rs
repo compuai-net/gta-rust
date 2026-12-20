@@ -52,6 +52,10 @@ pub struct Config {
     pub guard_freeze: u32,
     /// Spin threshold in same-PC instructions (0 = default 4_000_000).
     pub guard_spin: u64,
+    /// Full audio capture: drain the ring per frame and accumulate into
+    /// res.audio, so --wav records the WHOLE run instead of only the last
+    /// 2 s of the ring. Default false keeps the legacy golden behaviour.
+    pub wav_full: bool,
 }
 
 impl Default for Config {
@@ -74,6 +78,7 @@ impl Default for Config {
             guard_path: String::new(),
             guard_freeze: 0,
             guard_spin: 0,
+            wav_full: false,
         }
     }
 }
@@ -181,6 +186,7 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
         eprintln!("error: cannot load ROM '{}'", cfg.rom_path);
         return 1;
     }
+    m.capture_full = cfg.wav_full;
     let force_valid = !cfg.save_type.is_empty() && cfg.save_type != "auto";
 
     // --- cartridge header + .sav status (C++ gba.cpp Step 06/11 output) ---
@@ -367,6 +373,9 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
                 }
                 let end = ((f + 1) * K_FRAME_CYCLES).min(budget);
                 m.run_to_cycle(end, hb_every);
+                if cfg.wav_full {
+                    m.ring.drain_into(&mut res.audio);
+                }
                 f += 1;
                 // Bind first: the if-let temporary would keep the RefMut
                 // alive through the body (-> double-borrow panic).
@@ -400,8 +409,19 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
                 rc = 5;
             }
         }
-    } else if cfg.key_script.is_empty() {
+    } else if cfg.key_script.is_empty() && !cfg.wav_full {
         m.run_to_cycle(budget, hb_every);
+    } else if cfg.key_script.is_empty() {
+        // --wav-full: frame-chunked so the ring can be drained per frame
+        // (a single run_to_cycle(budget) would let the 2 s ring fill and
+        // the pump stall, losing the head of the tune).
+        let mut f = base_cycles / K_FRAME_CYCLES;
+        while f * K_FRAME_CYCLES < budget {
+            let end = ((f + 1) * K_FRAME_CYCLES).min(budget);
+            m.run_to_cycle(end, hb_every);
+            m.ring.drain_into(&mut res.audio);
+            f += 1;
+        }
     } else {
         // Headless input: run frame-by-frame so key press/release edges land
         // exactly on frame boundaries (the ROM polls KEYINPUT at vblank).
@@ -424,6 +444,9 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
             }
             let end = ((f + 1) * K_FRAME_CYCLES).min(budget);
             m.run_to_cycle(end, hb_every);
+            if cfg.wav_full {
+                m.ring.drain_into(&mut res.audio);
+            }
             f += 1;
         }
     }
@@ -489,7 +512,13 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     // Framebuffer: the PPU's 240x160 RGB555 words (Step 06).
     res.fb = m.fb().to_vec();
     debug_assert_eq!(res.fb.len(), K_FB_W * K_FB_H);
-    m.ring.drain(&mut res.audio);
+    if cfg.wav_full {
+        // Per-frame drains already accumulated everything; flush the
+        // remaining sub-frame tail (<= 1 frame of samples).
+        m.ring.drain_into(&mut res.audio);
+    } else {
+        m.ring.drain(&mut res.audio);
+    }
     if let Some(mut t) = trace_cell.borrow_mut().take() {
         t.close();
     }

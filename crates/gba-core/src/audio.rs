@@ -101,6 +101,22 @@ impl AudioRing {
         n
     }
 
+    /// Consuming drain that APPENDS to `out` (does not clear it): copies
+    /// every sample produced so far, oldest first, advancing the read
+    /// cursor. Used by the --wav-full capture, which drains once per frame
+    /// and accumulates the whole run in res.audio (the fixed 2 s ring
+    /// alone would only hold the last 2 s).
+    pub fn drain_into(&mut self, out: &mut Vec<i16>) {
+        let mut scratch = [0i16; 4096];
+        loop {
+            let n = self.read_some(&mut scratch);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&scratch[..n as usize]);
+        }
+    }
+
     /// Drain everything currently buffered, oldest first (non-consuming;
     /// the CLI WAV path). C++ `drain`.
     pub fn drain(&self, out: &mut Vec<i16>) {
@@ -115,5 +131,37 @@ impl AudioRing {
             let idx = ((start as u64 + i) % c) as usize;
             out.push(self.buf[idx]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_into_consumes_in_order_and_appends() {
+        let mut r = AudioRing::new(8);
+        for i in 0..5 {
+            r.push(i * 10);
+        }
+        let mut out = vec![-1];
+        r.drain_into(&mut out);
+        assert_eq!(out, vec![-1, 0, 10, 20, 30, 40]); // appends, does not clear
+        assert_eq!(r.pending(), 0);
+        r.push(999);
+        let mut out2 = Vec::new();
+        r.drain_into(&mut out2);
+        assert_eq!(out2, vec![999]);
+    }
+
+    #[test]
+    fn drain_into_drops_overrun_like_read_some() {
+        let mut r = AudioRing::new(4);
+        for i in 0..6 {
+            r.push(i * 10);
+        }
+        let mut out = Vec::new();
+        r.drain_into(&mut out);
+        assert_eq!(out, vec![20, 30, 40, 50]); // last 4 (capacity), oldest dropped
     }
 }

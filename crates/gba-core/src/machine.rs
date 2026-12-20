@@ -59,6 +59,11 @@ pub struct Machine {
     /// Windows signature). The guard turns that silent failure into a loud
     /// refusal.
     pub booted: bool,
+    /// When true (driver --wav-full), the audio pump's backlog cap is
+    /// lifted: the driver drains the ring per frame and accumulates the
+    /// whole run, so the 2 s cap must not stall production. The GUI
+    /// never sets this (its SDL audio callback consumes the ring).
+    pub capture_full: bool,
 }
 
 impl Default for Machine {
@@ -87,6 +92,7 @@ impl Machine {
             sav_path: String::new(),
             sav_loaded: false,
             booted: false,
+            capture_full: false,
         }
     }
 
@@ -219,7 +225,14 @@ impl Machine {
                                      // this can never spin forever (the Step 10 frame-120
                                      // stall fix, kept).
             let audio_target = self.cpu.cycles / 350;
-            let audio_cap = self.ring.capacity() as u64;
+            // Full-capture mode: lift the 2 s backlog cap (the driver
+            // drains per frame, so the ring stays shallow). The legacy cap
+            // still bounds the --audio-off / GUI path.
+            let audio_cap = if self.capture_full {
+                u64::MAX
+            } else {
+                self.ring.capacity() as u64
+            };
             while self.ring.produced() < audio_target && self.ring.pending() < audio_cap {
                 let s = match self.bus.apu_mut() {
                     Some(apu) => apu.sample_tick(),
