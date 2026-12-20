@@ -5,8 +5,8 @@
 //! WHY hand-rolled instead of the `sdl2` crate: zero network/build.rs
 //! uncertainty, and every constant below was verified against the actual
 //! headers of the linked SDL 2.32.8 build (a scratch C program printed the
-//! values -- e.g. SDL_PIXELFORMAT_ARGB8888 is 0x16362004 here, NOT the
-//! commonly quoted 0x16362444).
+//! values -- e.g. SDL_PIXELFORMAT_ARGB8888 is 0x16462004 here
+//! (SDL_DEFINE_PIXELFORMAT(PACKED32, ARGB, 8888, 32, 4)).
 //!
 //! Event struct layout note: this SDL 2.32 header set lays out
 //! SDL_KeyboardEvent/SDL_WindowEvent with an explicit `timestamp`+`windowID`
@@ -127,7 +127,13 @@ pub const SDL_INIT_EVENTS: u32 = 0x0000_4000;
 pub const SDL_WINDOW_FULLSCREEN: u32 = 0x0000_0001;
 pub const SDL_WINDOW_SHOWN: u32 = 0x0000_0004;
 pub const SDL_RENDERER_SOFTWARE: u32 = 0x0000_0001;
-pub const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
+pub const SDL_RENDERER_ACCELERATED: u32 = 0x0000_0002;
+pub const SDL_RENDERER_PRESENTVSYNC: u32 = 0x0000_0004;
+/// SDL_WINDOWPOS_CENTERED in SDL 2.32: SDL_WINDOWPOS_CENTERED_DISPLAY(0)
+/// = 0x2FFF0000 (mask 0x2FFF0000, SDL_video.h). Passing -1 instead made
+/// SDL place the window at (32767, 32767) -- off-screen.
+pub const SDL_WINDOWPOS_CENTERED: i32 = 0x2FFF_0000_u32 as i32; // SDL 2.32 SDL_video.h: SDL_WINDOWPOS_CENTERED_DISPLAY(0)
+pub const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1646_2004;
 pub const AUDIO_S16SYS: u16 = 0x8010; // SDL 2.32 on x86: AUDIO_S16LSB
 pub const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
 

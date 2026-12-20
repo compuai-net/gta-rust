@@ -1363,8 +1363,8 @@ fn run() {
         let c = std::ffi::CString::new(title).unwrap();
         sdl::SDL_CreateWindow(
             c.as_ptr(),
-            -1, // SDL_WINDOWPOS_CENTERED
-            -1,
+            sdl::SDL_WINDOWPOS_CENTERED,
+            sdl::SDL_WINDOWPOS_CENTERED,
             240 * scale,
             (160 + menubar::BAR_H as i32) * scale,
             sdl::SDL_WINDOW_SHOWN,
@@ -1381,7 +1381,21 @@ fn run() {
     if cfg.fullscreen {
         unsafe { sdl::SDL_SetWindowFullscreen(win, sdl::SDL_WINDOW_FULLSCREEN) };
     }
-    let ren = unsafe { sdl::SDL_CreateRenderer(win, -1, sdl::SDL_RENDERER_SOFTWARE) };
+    // Accelerated (D3D/GDI on Windows) first: SDL's software renderer is
+    // invisible to Win32 window capture in this environment; the D3D
+    // renderer is what the user actually sees. Software is the fallback.
+    let ren = unsafe {
+        let r = sdl::SDL_CreateRenderer(
+            win,
+            -1,
+            sdl::SDL_RENDERER_ACCELERATED | sdl::SDL_RENDERER_PRESENTVSYNC,
+        );
+        if r.is_null() {
+            sdl::SDL_CreateRenderer(win, -1, sdl::SDL_RENDERER_SOFTWARE)
+        } else {
+            r
+        }
+    };
     if ren.is_null() {
         eprintln!("gui: cannot create renderer: {}", sdl::last_error());
         unsafe {
