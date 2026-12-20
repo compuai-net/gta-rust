@@ -5,7 +5,7 @@
 //! WHY hand-rolled instead of the `sdl2` crate: zero network/build.rs
 //! uncertainty, and every constant below was verified against the actual
 //! headers of the linked SDL 2.32.8 build (a scratch C program printed the
-//! values -- e.g. SDL_PIXELFORMAT_ARGB8888 is 0x16462004 here
+//! values -- e.g. SDL_PIXELFORMAT_ARGB8888 is 0x14352004 (SDL_DEFINE_PIXELFORMAT(PACKED32, ARGB, 8888, 32, 4)) -- the previous 0x16462004 decoded as order=RGBA/layout=2101010 and swapped R and B
 //! (SDL_DEFINE_PIXELFORMAT(PACKED32, ARGB, 8888, 32, 4)).
 //!
 //! Event struct layout note: this SDL 2.32 header set lays out
@@ -133,7 +133,7 @@ pub const SDL_RENDERER_PRESENTVSYNC: u32 = 0x0000_0004;
 /// = 0x2FFF0000 (mask 0x2FFF0000, SDL_video.h). Passing -1 instead made
 /// SDL place the window at (32767, 32767) -- off-screen.
 pub const SDL_WINDOWPOS_CENTERED: i32 = 0x2FFF_0000_u32 as i32; // SDL 2.32 SDL_video.h: SDL_WINDOWPOS_CENTERED_DISPLAY(0)
-pub const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1646_2004;
+pub const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1435_2004; // SDL_DEFINE_PIXELFORMAT(PACKED32=4, ARGB=3, 8888=5, 32, 4)
 pub const AUDIO_S16SYS: u16 = 0x8010; // SDL 2.32 on x86: AUDIO_S16LSB
 pub const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
 

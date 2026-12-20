@@ -207,19 +207,20 @@ impl Machine {
             // the bus explicitly (disjoint-field borrow: ppu + bus).
             self.ppu.step(&mut self.bus, c);
             self.bus.step_timers(c); // Step 06: timers run on the master clock
-                                     // Audio: target ~cycles/350 samples (~802/frame at 48 kHz /
-                                     // ~59.73 Hz), CAPPED at the ring capacity (2 s = 96000):
-                                     // pending() is min(total,capacity), so an uncapped larger target
-                                     // is unreachable and this loop would spin forever (the Step 10
-                                     // frame-120 stall fix).
+                                     // Audio: ~cycles/350 samples (~802/frame at 48 kHz /
+                                     // ~59.73 Hz), compared against the ABSOLUTE produced
+                                     // counter (pending() is only a relative backlog, so
+                                     // comparing the two directly stalled the pump once the
+                                     // ring filled). The backlog cap (2 s = 96000) keeps an
+                                     // un-consumed run (headless --audio off, no consumer)
+                                     // from growing without bound: production pauses while
+                                     // the ring is full and resumes as soon as a consumer
+                                     // drains -- each iteration adds exactly one sample, so
+                                     // this can never spin forever (the Step 10 frame-120
+                                     // stall fix, kept).
             let audio_target = self.cpu.cycles / 350;
             let audio_cap = self.ring.capacity() as u64;
-            let want = if audio_target < audio_cap {
-                audio_target
-            } else {
-                audio_cap
-            };
-            while self.ring.pending() < want {
+            while self.ring.produced() < audio_target && self.ring.pending() < audio_cap {
                 let s = match self.bus.apu_mut() {
                     Some(apu) => apu.sample_tick(),
                     None => 0,

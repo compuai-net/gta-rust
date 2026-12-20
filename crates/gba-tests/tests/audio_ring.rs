@@ -77,3 +77,23 @@ fn default_capacity_is_two_seconds() {
     assert_eq!(r.capacity(), AudioRing::SAMPLE_RATE * 2);
     assert_eq!(r.capacity(), 96_000, "the Step 10 stall-fix cap");
 }
+
+#[test]
+fn pending_counts_backlog_after_read_some() {
+    // Regression: pending() ignored the read cursor, so once the ring held
+    // `capacity` samples the Machine audio pump (while pending() < want)
+    // never ticked the APU again. pending() must drop as read_some()
+    // consumes, and produced() must be the absolute, consumer-agnostic
+    // counter the pump compares against cycles/350.
+    let mut r = AudioRing::new(8);
+    for i in 0..8 { r.push(i as i16); }
+    assert_eq!(r.pending(), 8);
+    assert_eq!(r.produced(), 8);
+    let mut buf = [0i16; 4];
+    assert_eq!(r.read_some(&mut buf), 4);
+    assert_eq!(r.pending(), 4, "backlog shrinks after consuming");
+    assert_eq!(r.produced(), 8, "produced() is absolute");
+    r.push(8); r.push(9);
+    assert_eq!(r.pending(), 6);
+    assert_eq!(r.produced(), 10);
+}

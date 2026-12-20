@@ -49,6 +49,31 @@ impl AudioRing {
 
     pub fn pending(&self) -> u64 {
         let c = self.capacity() as u64;
+        // Producer-side backlog: samples written but not yet consumed by
+        // read_some(). The read cursor `r` must be subtracted, otherwise
+        // pending() saturates at the capacity and the Machine audio pump
+        // stops ticking the APU after 2 s of un-consumed output (the
+        // headless / --audio off case; the GUI callback only un-blocks it
+        // incidentally by draining).
+        let unread = self.total.saturating_sub(self.r as u64);
+        if unread < c {
+            unread
+        } else {
+            c
+        }
+    }
+
+    /// Absolute number of samples ever pushed (monotonic, consumer-agnostic).
+    /// The Machine pump compares this against `cycles / 350` to keep the
+    /// APU tick rate correct regardless of how much a consumer has drained.
+    pub fn produced(&self) -> u64 {
+        self.total
+    }
+
+    /// Buffer-level pending (ignores the read cursor): what drain() returns.
+    /// Used only by the non-consuming WAV export.
+    fn buffered(&self) -> u64 {
+        let c = self.capacity() as u64;
         if self.total < c {
             self.total
         } else {
@@ -80,7 +105,7 @@ impl AudioRing {
     /// the CLI WAV path). C++ `drain`.
     pub fn drain(&self, out: &mut Vec<i16>) {
         out.clear();
-        let n = self.pending();
+        let n = self.buffered();
         let c = self.capacity() as u64;
         // Oldest buffered sample sits at w_ when the ring is full, else at 0.
         let start = if self.total >= c { self.w } else { 0 };
