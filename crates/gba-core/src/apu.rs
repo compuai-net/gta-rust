@@ -429,6 +429,12 @@ impl Apu {
             SND1_CNT_X => {
                 // frequency/control (NR13/NR14)
                 self.ch1.len.flag = ((v >> 14) & 1) != 0;
+                if self.ch1.len.flag {
+                    // GBATEK: length counter starts from the write that
+                    // arms the flag; a stale accumulator from a previous
+                    // segment would expire the channel instantly.
+                    self.ch1.len.acc = 0;
+                }
                 self.ch1.set_freq(v & 0x7FF);
                 self.ch1.restart(); // lenient: any CNT_X write starts
                 self.on_flags |= 0x1;
@@ -444,6 +450,9 @@ impl Apu {
             }
             SND2_CNT_X => {
                 self.ch2.len.flag = ((v >> 14) & 1) != 0;
+                if self.ch2.len.flag {
+                    self.ch2.len.acc = 0;
+                }
                 self.ch2.set_freq(v & 0x7FF);
                 self.ch2.restart();
                 self.on_flags |= 0x2;
@@ -466,6 +475,9 @@ impl Apu {
             SND3_CNT_X => {
                 // frequency/control (NR33/NR34)
                 self.ch3.len.flag = ((v >> 14) & 1) != 0;
+                if self.ch3.len.flag {
+                    self.ch3.len.acc = 0;
+                }
                 self.ch3.rate = v & 0x7FF;
                 self.ch3.digit_inc = digit_inc_for(self.ch3.rate);
                 self.ch3.restart();
@@ -483,6 +495,9 @@ impl Apu {
             SND4_CNT_H => {
                 // frequency/control (NR43/NR44)
                 self.ch4.len.flag = ((v >> 14) & 1) != 0;
+                if self.ch4.len.flag {
+                    self.ch4.len.acc = 0;
+                }
                 self.ch4.div_r = (v & 7) as u8;
                 self.ch4.width7 = ((v >> 3) & 1) != 0;
                 self.ch4.shift_s = ((v >> 4) & 0xF) as u8;
