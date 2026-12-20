@@ -3,6 +3,7 @@
 //! gba-core lives here (single-threaded), the HTTP thread only enqueues.
 
 use gba_core::disasm::{arm_disasm, thumb_disasm};
+use crate::api::{MemData, Snapshot};
 use gba_core::machine::{Machine, SavOpts};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -89,6 +90,10 @@ pub struct Session {
     pub tx: Sender<Cmd>,
     pub shared: Arc<Mutex<DbgShared>>,
     pub rom: String,
+    /// Worker-refreshed CPU/PPU snapshot (shared with the HTTP thread).
+    pub snap: crate::api::Snap,
+    /// Worker-filled memory window for GET /mem (one-shot, see api.rs).
+    pub mem: crate::api::MemBuf,
 }
 
 impl Session {
@@ -101,14 +106,20 @@ impl Session {
         let shared = Arc::new(Mutex::new(DbgShared::new()));
         let (tx, rx) = channel::<Cmd>();
         let sh = shared.clone();
+        let snap: crate::api::Snap = Arc::new(Mutex::new(None));
+        let mem: crate::api::MemBuf = Arc::new(Mutex::new(None));
+        let snap_out = snap.clone();
+        let mem_out = mem.clone();
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024) // 64 MiB: Machine is ~16 MiB (fb)
-            .spawn(move || worker_loop(rom_clone, bios, save, rx, sh))
+            .spawn(move || worker_loop(rom_clone, bios, save, rx, sh, snap_out, mem_out))
             .expect("spawn worker");
         Session {
             tx,
             shared,
 rom: rom.to_string(),
+            snap,
+            mem,
         }
     }
 
@@ -118,7 +129,7 @@ rom: rom.to_string(),
 }
 
 /// The worker loop: owns the Machine, processes commands.
-fn worker_loop(rom: String, bios: String, save: String, rx: Receiver<Cmd>, shared: Arc<Mutex<DbgShared>>) {
+fn worker_loop(rom: String, bios: String, save: String, rx: Receiver<Cmd>, shared: Arc<Mutex<DbgShared>>, snap: crate::api::Snap, mem: crate::api::MemBuf) {
     let mut m = Machine::new();
     if !bios.is_empty() && !m.load_bios(&bios) {
         eprintln!("gba-dbg: cannot load BIOS '{}'", bios);
@@ -133,6 +144,7 @@ fn worker_loop(rom: String, bios: String, save: String, rx: Receiver<Cmd>, share
         return;
     }
     eprintln!("gba-dbg: booted {} (bios={})", rom, if bios.is_empty() { "none" } else { "yes" });
+    refresh_snapshot(&mut m, &snap, &shared);
 
     let frame_cycles: u64 = 280_896;
 
@@ -140,10 +152,12 @@ fn worker_loop(rom: String, bios: String, save: String, rx: Receiver<Cmd>, share
         match cmd {
             Cmd::Step(n) => {
                 let stop = step_n(&mut m, &shared, n);
+                refresh_snapshot(&mut m, &snap, &shared);
                 set_stop_str(&shared, &stop);
             }
             Cmd::RunTo(target) => {
                 let stop = run_to(&mut m, &shared, target);
+                refresh_snapshot(&mut m, &snap, &shared);
                 set_stop_str(&shared, &stop);
             }
             Cmd::Resume => {
@@ -181,6 +195,7 @@ fn worker_loop(rom: String, bios: String, save: String, rx: Receiver<Cmd>, share
                                 Cmd::Stack => {}
                                 Cmd::Resume => {}
                             }
+                            refresh_snapshot(&mut m, &snap, &shared);
                             if let Some(ref s) = stop {
                                 set_stop_str(&shared, &s);
                             }
@@ -208,13 +223,15 @@ fn worker_loop(rom: String, bios: String, save: String, rx: Receiver<Cmd>, share
                         }
                     }
                 }
+                refresh_snapshot(&mut m, &snap, &shared);
                 if stop.is_none() && budget == 0 {
                     set_stop_str(&shared, "resume budget exhausted (~1s)");
                 }
                 set_running(&shared, false);
             }
-            Cmd::Mem(_addr, _len) => {
-                // memory reads are stateless; handled in the api layer
+            Cmd::Mem(addr, len) => {
+                let data = read_mem_window(&mut m, addr, len);
+                *mem.lock().unwrap() = Some(data);
             }
             Cmd::Watch(addr, mask, enabled) => {
                 toggle_watch(&shared, addr, mask, enabled);
@@ -225,7 +242,9 @@ fn worker_loop(rom: String, bios: String, save: String, rx: Receiver<Cmd>, share
             Cmd::Save => {
                 let _ = m.flush_sav();
             }
-            Cmd::State => {}
+            Cmd::State => {
+                refresh_snapshot(&mut m, &snap, &shared);
+            }
             Cmd::Trace(_n) => {}
             Cmd::Stack => {}
             Cmd::Quit => {
@@ -358,4 +377,40 @@ fn set_stop_str(shared: &Arc<Mutex<DbgShared>>, stop: &str) {
     let mut sh = shared.lock().unwrap();
     sh.paused = true;
     sh.last_stop = Some(stop.to_string());
+}
+/// Refresh the shared CPU/PPU snapshot the HTTP thread serves from
+/// (/state, /regs, /stack). Called by the worker after boot and after
+/// every command that can move the machine.
+fn refresh_snapshot(m: &mut Machine, snap: &crate::api::Snap, shared: &Arc<Mutex<DbgShared>>) {
+    let pc = m.cpu.r[15].wrapping_sub(8);
+    let thumb = m.cpu.thumb;
+    let (raw, disasm) = fetch_disasm(m, pc, thumb);
+    let s = Snapshot {
+        r: m.cpu.r,
+        cpsr: m.cpu.cpsr,
+        cycles: m.cpu.cycles,
+        thumb,
+        halted: m.cpu.halted,
+        pc,
+        disasm,
+        raw,
+        ie: m.bus.read16(0x0400_0200, pc, false),
+        iff: m.bus.read16(0x0400_0202, pc, false),
+        ime: m.bus.read16(0x0400_0208, pc, false),
+        dispstat: m.ppu.dispstat_flags(),
+        vcount: m.ppu.line().max(0) as u16,
+        frames: m.cpu.cycles / 280_896,
+    };
+    *snap.lock().unwrap() = Some(s);
+    let _ = shared; // kept for symmetry with the other worker helpers
+}
+
+/// Read a memory window byte-by-byte from the bus. Bus reads go through
+/// &mut Bus, so only the worker thread may do this.
+fn read_mem_window(m: &mut Machine, addr: u32, len: u32) -> MemData {
+    let mut data: Vec<u8> = Vec::with_capacity(len.min(1024) as usize);
+    for i in 0..len.min(1024) {
+        data.push(m.bus.read8(addr.wrapping_add(i), addr, false));
+    }
+    MemData { addr, data }
 }

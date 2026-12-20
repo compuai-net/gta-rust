@@ -34,9 +34,23 @@ pub struct Snapshot {
 /// The shared snapshot (worker writes, HTTP reads).
 pub type Snap = Arc<Mutex<Option<Snapshot>>>;
 
+/// One memory window the worker filled for GET /mem.
+#[derive(Clone)]
+pub struct MemData {
+    pub addr: u32,
+    pub data: Vec<u8>,
+}
+
+/// The shared memory-window buffer (worker writes, HTTP reads).
+/// GET /mem enqueues Cmd::Mem and polls this until the worker
+/// fills it (same pattern as wait_for_snapshot).
+pub type MemBuf = Arc<Mutex<Option<MemData>>>;
+
+
 pub fn build_router(
     session: &Session,
     snap: Snap,
+    mem: MemBuf,
     stop: Arc<AtomicBool>,
 ) -> Router {
     let mut r = Router::new();
@@ -69,6 +83,9 @@ pub fn build_router(
             j.set("running", Json::Bool(sh.running));
             j.set("trace_len", Json::Num(sh.trace.len() as f64));
             j.set("seq", Json::Num(sh.seq as f64));
+            if let Some(stop) = &sh.last_stop {
+                j.set("last_stop", Json::Str(stop.clone()));
+            }
             Response::json(200, j.render())
         });
     }
@@ -90,23 +107,36 @@ pub fn build_router(
         });
     }
 
-    // GET /mem?addr=0x..&len=16 -> memory window
+    // GET /mem?addr=0x..&len=16 -> memory window (worker roundtrip)
     {
-        let snap = snap.clone();
+        let mem = mem.clone();
         let tx = session.tx.clone();
         r.add("GET", "/mem", move |req: &Request| {
             let addr = req.query.get("addr").and_then(|s| parse_hex(s)).unwrap_or(0);
             let len = req.query.get("len").and_then(|s| s.parse().ok()).unwrap_or(16u32).min(1024);
-            // snapshot has no mem; we ask the worker via a State-like roundtrip.
-            // Simplest: read from the snapshot's r[] is wrong -- we need the bus.
-            // The worker exposes mem through a dedicated channel; here we just
-            // return a placeholder + note. Real impl: worker reads bus and
-            // writes into a shared mem-buffer the HTTP thread copies out.
-            let _ = tx;
+            // Bus reads need &mut Bus, so only the worker may do them:
+            // clear the stale window, enqueue Cmd::Mem, poll until filled.
+            *mem.lock().unwrap() = None;
+            let _ = tx.send(Cmd::Mem(addr, len));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            let mut result: Option<MemData> = None;
+            while std::time::Instant::now() < deadline {
+                if let Some(d) = mem.lock().unwrap().clone() {
+                    result = Some(d);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             let mut j = Json::obj();
             j.set("addr", Json::Num(addr as f64));
             j.set("len", Json::Num(len as f64));
-            j.set("note", Json::Str("mem reads require worker roundtrip; see /mem-r".into()));
+            match result {
+                Some(d) => {
+                    j.set("data", hex_words_json(&d.data));
+                    j.set("bytes", Json::Arr(d.data.iter().map(|b| Json::Num(*b as f64)).collect()));
+                }
+                None => j.set("error", Json::Str("worker did not answer in time".into())),
+            }
             Response::json(200, j.render())
         });
     }
@@ -117,7 +147,7 @@ pub fn build_router(
         let snap = snap.clone();
         r.add("POST", "/step", move |req: &Request| {
             let n = req.query.get("n").and_then(|s| s.parse().ok()).unwrap_or(1u64);
-            tx.send(Cmd::Step(n));
+            let _ = tx.send(Cmd::Step(n));
             wait_for_snapshot(&snap);
             Response::json(200, r#"{"ok":true}"#.into())
         });
@@ -129,7 +159,7 @@ pub fn build_router(
         let snap = snap.clone();
         r.add("POST", "/run", move |req: &Request| {
             let target = req.query.get("cycles").and_then(|s| parse_hex(s)).unwrap_or(0);
-            tx.send(Cmd::RunTo(target as u64));
+            let _ = tx.send(Cmd::RunTo(target as u64));
             wait_for_snapshot(&snap);
             Response::json(200, r#"{"ok":true}"#.into())
         });
@@ -140,7 +170,7 @@ pub fn build_router(
         let tx = session.tx.clone();
         let snap = snap.clone();
         r.add("POST", "/resume", move |_: &Request| {
-            tx.send(Cmd::Resume);
+            let _ = tx.send(Cmd::Resume);
             wait_for_snapshot(&snap);
             Response::json(200, r#"{"ok":true,"note":"running until bp/watchpoint or ~1s"}"#.into())
         });
@@ -169,7 +199,7 @@ pub fn build_router(
             let addr = req.query.get("addr").and_then(|s| parse_hex(s)).unwrap_or(0);
             let mask = req.query.get("mask").and_then(|s| parse_hex(s)).unwrap_or(0xFFFFFFFF);
             let enabled = req.query.get("enabled").and_then(|s| s.parse().ok()).unwrap_or(true);
-            tx.send(Cmd::Watch(addr, mask, enabled));
+            let _ = tx.send(Cmd::Watch(addr, mask, enabled));
             Response::json(200, r#"{"ok":true}"#.into())
         });
     }
@@ -180,7 +210,7 @@ pub fn build_router(
         r.add("POST", "/bp", move |req: &Request| {
             let addr = req.query.get("addr").and_then(|s| parse_hex(s)).unwrap_or(0);
             let enabled = req.query.get("enabled").and_then(|s| s.parse().ok()).unwrap_or(true);
-            tx.send(Cmd::Break(addr, enabled));
+            let _ = tx.send(Cmd::Break(addr, enabled));
             Response::json(200, r#"{"ok":true}"#.into())
         });
     }
@@ -215,7 +245,7 @@ pub fn build_router(
     {
         let tx = session.tx.clone();
         r.add("POST", "/save", move |_: &Request| {
-            tx.send(Cmd::Save);
+            let _ = tx.send(Cmd::Save);
             Response::json(200, r#"{"ok":true}"#.into())
         });
     }
@@ -258,6 +288,19 @@ fn trace_json(t: &TraceEntry) -> Json {
     j
 }
 
+/// Group bytes into little-endian 32-bit words (GBA memory order), formatted as "0x........".
+fn hex_words_json(data: &[u8]) -> Json {
+    let mut words: Vec<Json> = Vec::new();
+    for chunk in data.chunks(4) {
+        let mut word: u32 = 0;
+        for (i, b) in chunk.iter().enumerate() {
+            word |= (*b as u32) << (8 * i);
+        }
+        words.push(Json::Str(format!("0x{word:08x}")));
+    }
+    Json::Arr(words)
+}
+
 fn parse_hex(s: &str) -> Option<u32> {
     let s = s.trim();
     if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -268,12 +311,15 @@ fn parse_hex(s: &str) -> Option<u32> {
 }
 
 /// Wait until the worker has refreshed the snapshot (poll with a timeout).
+/// The snapshot is written once at boot, so `is_some()` would return
+/// immediately even before the command ran; wait for a *newer* refresh
+/// instead (compare the cycle counter, which only moves on real work).
 fn wait_for_snapshot(snap: &Snap) {
+    let before = snap.lock().unwrap().as_ref().map(|s| s.cycles);
     let start = std::time::Instant::now();
     while start.elapsed().as_millis() < 500 {
-        if snap.lock().unwrap().is_some() {
-            // give the worker a moment to finish the command
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let cur = snap.lock().unwrap().as_ref().map(|s| s.cycles);
+        if cur.is_some() && cur != before {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));

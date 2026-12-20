@@ -10,7 +10,7 @@
 //! REST surface (see api module):
 //!   GET  /state            -> full CPU/PPU state + disasm at pc
 //!   GET  /regs             -> r0..r15, cpsr, cycles, thumb, halted
-//!   GET  /mem?addr=&len=   -> memory window as hex words
+//!   GET  /mem?addr=&len=   -> memory window (worker roundtrip, hex words + bytes)
 //!   POST /step?n=1         -> step n instructions (from current pc)
 //!   POST /run?cycles=N     -> run until cycle budget reached
 //!   POST /resume           -> run continuously until paused again

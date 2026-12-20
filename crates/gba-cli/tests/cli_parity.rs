@@ -122,6 +122,11 @@ fn trace_parity_dump_ewram() {
         assert_eq!(rc, 0, "{name}: rc");
         let got = std::fs::read_to_string(&trace_out).unwrap();
         let want = std::fs::read_to_string(format!("{GOLDEN}/{name}.trace.log")).unwrap();
+        // Goldens were recorded on Linux (LF); on a Windows checkout git
+        // may materialise them with CRLF while the CLI writes LF.
+        // Compare newline-normalised so the byte-parity check is about
+        // content, not about the checkout's line endings.
+        let want = want.replace("\r\n", "\n");
         assert_eq!(got, want, "{name}: trace log differs");
     }
 }

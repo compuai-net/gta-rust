@@ -106,14 +106,13 @@ Server herunterfahren.
 
 ## Bekannte Limitationen
 
-1. **Snapshot wird nicht aktualisiert**: `/state` und `/regs` zeigen
-   leere Register, weil der Worker den Snapshot nicht nach jedem
-   Step/Run refreshed. Fix: Worker schreibt nach jedem Cmd in einen
-   shared `Snapshot` (Arc<Mutex<Option<Snapshot>>>).
+1. **Snapshot**: Der Worker refreshed nach jedem Cmd (Boot, Step, Run,
+   Resume, State) in einen shared `Snapshot` (Arc<Mutex<Option<Snapshot>>>);
+   `/state`, `/regs` und `/stack` zeigen daher live echte Register.
 
-2. **Memory-Reads** (`/mem`) sind ein Placeholder: Worker-Roundtrip
-   erforderlich (Bus-Zugriff ist !Send). Workaround: `GBA_DUMP_MEM`
-   env-var im gba-cli nutzen.
+2. **Memory-Reads** (`/mem`): Worker-Roundtrip über `Cmd::Mem` in einen
+   shared Buffer, den der HTTP-Thread kopiert (Bus-Zugriff ist !Send).
+   Gibt `data` (32-Bit-Wörter, hex) und `bytes` zurück.
 
 3. **Watchpoints** auf Memory-Writes sind deferred: Erfordern einen
    Bus-Trace-Hook (`set_mem_trace`), der nach jedem Write prüft, ob
@@ -152,17 +151,10 @@ Invoke-WebRequest -Uri "http://127.0.0.1:7777/quit" -Method POST
 
 ## Nächste Schritte
 
-1. **Snapshot-Aktualisierung**: Worker schreibt nach jedem Cmd in
-   `Arc<Mutex<Option<Snapshot>>>`, damit `/state` und `/regs` echte
-   Register zeigen.
-
-2. **Memory-Reads**: Worker liest `bus.read32(addr)` und schreibt in
-   einen shared Buffer, den der HTTP-Thread kopiert.
-
-3. **Watchpoints**: `bus.set_mem_trace(hook)` registrieren, der Hook
+1. **Watchpoints**: `bus.set_mem_trace(hook)` registrieren, der Hook
    prüft nach jedem Write die Watch-Liste.
 
-4. **Step-Over/Step-Into**: LR/Stack-Tracking + Return-Detection.
+2. **Step-Over/Step-Into**: LR/Stack-Tracking + Return-Detection.
 
-5. **GDB Remote Serial Protocol**: Kompatibilität mit gdb / gdbserver
+3. **GDB Remote Serial Protocol**: Kompatibilität mit gdb / gdbserver
    für native Debugging-Tools.

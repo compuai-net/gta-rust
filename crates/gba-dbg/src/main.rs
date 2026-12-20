@@ -58,13 +58,13 @@ fn main() {
 
     // Shared snapshot (worker writes, HTTP reads). For simplicity we keep a
     // raw Option; the worker refreshes it on each command via a channel.
-    let snap: api::Snap = Arc::new(Mutex::new(None));
-
-    // Stop flag (HTTP /quit sets it; the serve loop checks between conns).
+    // The worker owns the snapshot/mem handles and refreshes them after
+    // boot and after every command (see dbgstate::Session); the HTTP
+    // thread reads the same handles via the session.
     let stop = Arc::new(AtomicBool::new(false));
 
     // Build the router.
-    let router = api::build_router(&session, snap.clone(), stop.clone());
+    let router = api::build_router(&session, session.snap.clone(), session.mem.clone(), stop.clone());
 
     // Spawn the HTTP server in a thread; the main thread waits for /quit.
     let http_stop = stop.clone();

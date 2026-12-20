@@ -600,13 +600,19 @@ mod tests {
 
     #[test]
     fn dump_writes_file_with_cpu_state() {
-        let path = "/workspace/.tmp/guard_test.dbglog";
+        // Platform-neutral: the old hardcoded "/workspace/..." path only
+        // exists on the Linux dev VM, not on Windows checkouts.
+        let path = std::env::temp_dir()
+            .join("guard_test.dbglog")
+            .to_string_lossy()
+            .into_owned();
+        let path_in = path.clone();
         with_machine(move |m| {
-            let mut g = DebugGuard::new(path, "unit-test");
+            let mut g = DebugGuard::new(path_in, "unit-test");
             g.on_instr(0x0800_0000, 0xE1A0_0000, 0x10);
             g.dump(m, "unit test reason");
         });
-        let txt = std::fs::read_to_string(path).expect("dump file written");
+        let txt = std::fs::read_to_string(&path).expect("dump file written");
         assert!(txt.contains("gta-rust CPU debug log"));
         assert!(txt.contains("unit test reason"));
         assert!(txt.contains("r15"));

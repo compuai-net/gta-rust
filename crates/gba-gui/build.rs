@@ -20,8 +20,21 @@ fn main() {
     let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target == "windows" {
         let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let mut candidates: Vec<String> = vec![
+            format!(r"{manifest}\..\..\vendor\sdl2\SDL2-2.32.8\lib\x64"),
+        ];
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            // Sibling clone of the C++ gba-emulator that ships the same
+            // SDL2-2.32.8 prebuilt (used by the Rust gba-emulator).
+            candidates.push(format!(r"{home}\work\gba-emulator\deps\SDL2-2.32.8\lib\x64"));
+            // The same SDL2 extracted into the gta-rust work clone.
+            candidates.push(format!(r"{home}\work\gta-rust\vendor\sdl2\SDL2-2.32.8\lib\x64"));
+        }
         let dir = std::env::var("SDL2_LIB_DIR")
-            .unwrap_or_else(|_| format!(r"{manifest}\..\..\vendor\sdl2\SDL2-2.32.8\lib\x64"));
+            .unwrap_or_else(|_| candidates
+                .into_iter()
+                .find(|d| std::path::Path::new(d).join("SDL2.lib").exists())
+                .unwrap_or_else(|| format!(r"{manifest}\..\..\vendor\sdl2\SDL2-2.32.8\lib\x64")));
         println!("cargo:rustc-link-search=native={dir}");
         println!("cargo:rustc-link-lib=dylib=SDL2");
         println!("cargo:rerun-if-env-changed=SDL2_LIB_DIR");
