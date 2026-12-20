@@ -872,6 +872,13 @@ impl Bus {
         let was_enabled = (old_h >> 15) & 1 != 0;
         let now_enabled = (self.dma.ch[ch].cnt_h >> 15) & 1 != 0;
         if now_enabled {
+            if !was_enabled {
+                // Hardware latches SAD/DAD on the enable edge; repeats
+                // advance the latched pointers, they do not re-read the
+                // programmed registers. (A write that keeps enable set
+                // re-arms a queued channel without relatching.)
+                self.dma.ch[ch].latch_from_programmed();
+            }
             if self.dma.ch[ch].timing() == 0 {
                 // Immediate: run on the 0->1 enable edge. (Immediate+repeat
                 // is unusual; repeat is honored by the VBlank/HBlank
@@ -910,13 +917,15 @@ impl Bus {
         self.dma_running |= run_bit;
         self.dma.ch[c].queued = false; // before the copy: re-entrancy guard for drain()
 
-        let n = self.dma.ch[c].transfers(c);
+        let n = self.dma.ch[c].run_transfers(c);
         let w32 = self.dma.ch[c].word32();
         let step = if w32 { 4u32 } else { 2 };
         let sc = self.dma.ch[c].src_ctrl();
         let dc = self.dma.ch[c].dest_ctrl();
-        let mut src = self.dma.ch[c].sad;
-        let mut dst = self.dma.ch[c].dad;
+        // Start from the LATCHED pointers, not the programmed registers:
+        // a repeating channel keeps advancing across runs.
+        let mut src = self.dma.ch[c].cur_sad;
+        let mut dst = self.dma.ch[c].cur_dad;
         let dad0 = self.dma.ch[c].dad;
 
         // ---- texwatch: range + pre-hash (gated) ----
@@ -1022,6 +1031,11 @@ impl Bus {
             }
         }
 
+        // Persist the advanced pointers: the next repeat continues here
+        // (hardware behavior; the programmed sad/dad are left untouched).
+        self.dma.ch[c].cur_sad = src;
+        self.dma.ch[c].cur_dad = dst;
+
         if self.dma.ch[c].irq_on_end() {
             self.raise_irq((1u32 << (8 + c)) as u16);
         }
@@ -1080,7 +1094,13 @@ impl Bus {
         for c in 0..4 {
             let (queued, enabled, dad, transfers, unit) = {
                 let d = &self.dma.ch[c];
-                (d.queued, d.enabled(), d.dad, d.transfers(c), d.unit_size())
+                (
+                    d.queued,
+                    d.enabled(),
+                    d.cur_dad,
+                    d.run_transfers(c),
+                    d.unit_size(),
+                )
             };
             if queued && enabled {
                 let lo = dad;

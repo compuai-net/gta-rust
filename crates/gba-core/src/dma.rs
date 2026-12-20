@@ -17,6 +17,12 @@
 //!   - VBlank/HBlank transfers are queued and pumped by the PPU (signals).
 //!   - Special timing (3) = sound FIFO: pumped by the machine's fifoLow path.
 //!   - Repeat: re-armed for the next timing event; enable stays set.
+//!     The source/dest pointers are LATCHED on the 0->1 enable edge
+//!     (`cur_sad`/`cur_dad`) and keep advancing across repeats -- hardware
+//!     does not re-read SAD/DAD for a queued channel. Re-reading them
+//!     replayed the same bytes forever (Crash Bandicoot FIFO DMA).
+//!   - Special timing (3) = sound FIFO: a refill always moves exactly 4
+//!     words (16 bytes) regardless of CNT_L (GBATEK).
 //!   - IRQ on end: IF bit 8+ch (GBATEK IE/IF table).
 //!   - drain(): a CPU access inside a queued transfer's destination runs it
 //!     first (the observable GBA drain behaviour).
@@ -43,6 +49,13 @@ pub struct DmaChannel {
     pub cnt_h: u16,
     /// Waiting for a VBlank/HBlank/special event.
     pub queued: bool,
+    /// Latched source pointer (hardware latches SAD on the enable edge and
+    /// keeps advancing it across repeats). NOT serialized: the savestate
+    /// blob stays byte-identical to the C++ golden, so load_state resets
+    /// this to the programmed `sad`.
+    pub cur_sad: u32,
+    /// Latched dest pointer (same rule as `cur_sad`). NOT serialized.
+    pub cur_dad: u32,
 }
 
 impl DmaChannel {
@@ -53,6 +66,8 @@ impl DmaChannel {
         cnt_l: 0,
         cnt_h: 0,
         queued: false,
+        cur_sad: 0,
+        cur_dad: 0,
     };
 
     /// C++ `DmaChannel::enabled` (CNT_H bit 15).
@@ -83,6 +98,27 @@ impl DmaChannel {
     pub fn src_ctrl(&self) -> u32 {
         ((self.cnt_h >> 7) & 3) as u32
     }
+    /// Special timing (3): sound-FIFO DMA. A FIFO refill always moves
+    /// exactly 4 words (16 bytes) regardless of CNT_L (GBATEK).
+    pub fn is_fifo(&self) -> bool {
+        self.timing() == 3
+    }
+    /// Effective transfer count for one run: 4 for FIFO DMAs, else the
+    /// hardware CNT_L semantics in `transfers`.
+    pub fn run_transfers(&self, channel: usize) -> u32 {
+        if self.is_fifo() {
+            4
+        } else {
+            self.transfers(channel)
+        }
+    }
+    /// (Re)latch the live pointers from the programmed registers.
+    /// Called on the 0->1 enable edge (and on savestate load).
+    pub fn latch_from_programmed(&mut self) {
+        self.cur_sad = self.sad;
+        self.cur_dad = self.dad;
+    }
+
     /// C++ `unitSize` (word32 ? 4 : 2).
     pub fn unit_size(&self) -> u32 {
         if self.word32() {
@@ -178,6 +214,9 @@ impl Dma {
             c.cnt_l = r.u16();
             c.cnt_h = r.u16();
             c.queued = r.u8() & 1 != 0;
+            // Latch is non-serialized (blob stays byte-identical to the C++
+            // golden): resume from the programmed addresses.
+            c.latch_from_programmed();
         }
         r.ok()
     }
