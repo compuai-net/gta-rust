@@ -960,8 +960,22 @@ impl Bus {
                 u32::from(self.read16(src, 0, false))
             };
             if w32 {
-                self.write32(dst, unit, 0);
-            } else {
+                // DMA writes into the IO window outside the APU FIFO ports
+                // (0x040000A0/0x040000A4) are ignored by the hardware:
+                // mGBA routes IO accesses through its IO handler, which
+                // only acts on the FIFO ports (and the DMA regs themselves
+                // are write-protected mid-transfer). A sound-FIFO DMA with
+                // CNT_L=0 (hardware-max 0x4000 units, DAD=0x040000A0) would
+                // otherwise overflow the whole IO block and zero IE/IF/IME/
+                // WAITCNT -- Zelda Minish Cap's boot DMA does exactly this,
+                // killing the VBlank IRQ it had just enabled (IE=0x2005) and
+                // freezing the CPU in its VBlank-flag poll. Skip those
+                // writes; source/dest advance and the run still completes
+                // (and a DMA that targets IE directly never reaches it).
+                if !is_io(dst) || dst == 0x0400_00A0 || dst == 0x0400_00A4 {
+                    self.write32(dst, unit, 0);
+                }
+            } else if !is_io(dst) || dst == 0x0400_00A0 || dst == 0x0400_00A4 {
                 self.write16(dst, unit as u16, 0);
             }
             self.dma_eeprom_write_size = 0;
@@ -1591,13 +1605,17 @@ mod dma_reentrancy_tests {
         // POST-FIX: Kanal laeuft genau einmal, der Write kommt durch.
         b.write32(0x0400_00F0, 0x1234, 0);
 
-        // Der Lauf hat stattgefunden: die 64KB-Überstromung hat DAD1 selbst
-        // mit Transferdatum Ueberschrieben (Unit 8 = 0x5A5A0008 bei dst 0xC0).
-        assert_eq!(b.dma.ch[1].dad, 0x5A5A_0008, "overflow copy reached own DAD reg");
-        // Guard sauber zurueckgesetzt und Kanal tot (corruptiertes CNT_H
-        // hat Enable-Bit 0).
+        // Der Lauf hat stattgefunden, aber die IO-Region ist DMA-sicher
+        // (IO-Guard in dma_run_channel): die 64KB-Ueberstroemung erreicht
+        // DAD1/CNT_H nicht mehr und korrumpiert sie nicht. Der Kanal bleibt
+        // enabled und gequeued (repeat) -- das ist das mGBA-treue Verhalten;
+        // die alte Assertion "dad == 0x5A5A0008" pruefte die kaputte
+        // Ueberstroemung, die IE/IF/IME loeschte (Zelda-Hang).
+        assert_eq!(b.dma.ch[1].dad, 0x0400_00A0, "IO guard keeps DAD1 intact");
+        assert_eq!(b.dma.ch[1].cnt_h, 0xB600, "IO guard keeps CNT_H intact");
         assert_eq!(b.dma_running, 0, "re-entrancy guard leaves no residue");
-        assert!(!b.dma.ch[1].enabled(), "channel disabled after corrupted CNT_H");
+        assert!(b.dma.ch[1].enabled(), "channel survives the overflow");
+        assert!(b.dma.ch[1].queued, "repeat re-arms after the run");
     }
 
     /// Ein zweiter Drain-Trigger nach dem ersten Lauf darf den toten Kanal
