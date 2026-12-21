@@ -941,6 +941,14 @@ impl Bus {
         let mut src = self.dma.ch[c].cur_sad;
         let mut dst = self.dma.ch[c].cur_dad;
         let dad0 = self.dma.ch[c].dad;
+        // Sound-FIFO DMAs (special timing) write to a FIXED port: the
+        // hardware ignores the destination control bits and always moves
+        // exactly 4 words to the FIFO port (GBATEK). Honoring destCtrl
+        // increment here walks cur_dad out of the FIFO window (Zelda
+        // Minish Cap: cnt_h=0xb600, destCtrl=inc, cur_dad advanced ~5 MB
+        // per frame) so every refill misses the FIFOs while fifo_low()
+        // stays true and the pump re-fires the channel endlessly.
+        let is_fifo_dma = self.dma.ch[c].is_fifo();
 
         // ---- texwatch: range + pre-hash (gated) ----
         let watch = self.texwatch.is_some();
@@ -1007,7 +1015,9 @@ impl Bus {
             } else if sc == 1 {
                 src = src.wrapping_sub(step);
             }
-            if dc == 0 {
+            if is_fifo_dma {
+                dst = dad0; // fixed FIFO port: never advance
+            } else if dc == 0 {
                 dst = dst.wrapping_add(step);
             } else if dc == 1 {
                 dst = dst.wrapping_sub(step);
