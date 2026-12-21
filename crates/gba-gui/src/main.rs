@@ -94,11 +94,12 @@ fn press_key(name: &str) -> Option<u16> {
     })
 }
 
-/// RGB555 -> RGB888 (identical formula to the CLI/goldens).
+/// RGB555 -> RGB888 (identical formula to the CLI/goldens). GBA stores
+/// B bits 0-4, G bits 5-9, R bits 10-14 (GBATEK BGR555).
 fn rgb555_to_rgb888(v: u32) -> [u8; 3] {
-    let r5 = (v >> 10) & 0x1F;
+    let r5 = v & 0x1F;
     let g5 = (v >> 5) & 0x1F;
-    let b5 = v & 0x1F;
+    let b5 = (v >> 10) & 0x1F;
     [
         ((r5 << 3) | (r5 >> 2)) as u8,
         ((g5 << 3) | (g5 >> 2)) as u8,

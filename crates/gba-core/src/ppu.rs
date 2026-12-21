@@ -54,10 +54,11 @@
 //! layers get priority 3, mode-4 "OBJs behind bitmap" nuance not modelled,
 //! out-of-range map/char addresses wrap within the flat 96K VRAM.
 //!
-//! FB words store the GBA RGB555 palette value (R bits 0-4, G 5-9, B 10-14,
-//! bit 15 ignored); the front-ends map to RGB888 (R = bits 10-14, B = bits
-//! 0-4 -- GBATEK BGR555; the 2026-12-13 session fixed a swapped-channel bug
-//! in the C++ CLI/GUI converters).
+//! FB words store the GBA BGR555 palette value (R bits 0-4, G 5-9, B
+//! 10-14, bit 15 ignored); the front-ends map to RGB888 with R = bits
+//! 0-4, B = bits 10-14 (GBATEK BGR555). The 2026-12-21 Crash debug
+//! found R/B swapped in the CLI/GUI/golden converters (orange sprites
+//! rendered blue); this comment used to state the swapped mapping.
 //!
 //! # Rust structure (documented divergence)
 //!
@@ -620,7 +621,8 @@ fn render_text_bg(bus: &Bus, bg: i32, line: i32, wm: &[WinMask; FB_W], px: &mut 
         let tx = (ax % 256) / 8;
         let ty = (ay % 256) / 8;
         let entry = vram16(bus, map_base + aoff + (ty * 32 + tx) as u32 * 2);
-        let tile_no = if c256 { entry & 0xFF } else { entry & 0x3FF };
+        // GBATEK "Screen Entry": tile number is 10 bits (0-9) for text BGs in BOTH depths; only affine BGs use 8-bit entries. The old c256 branch masked with 0xFF and fetched tile (n & 0xFF) instead of n -- Crash BG0 tree trunks (tiles 256..511) rendered as random blocks.
+        let tile_no = entry & 0x3FF;
         let hflip = (entry >> 10) & 1 != 0;
         let vflip = (entry >> 11) & 1 != 0;
         let pal_no = ((entry >> 12) & 0xF) as i32;
@@ -856,7 +858,11 @@ fn render_objs(
                     tn &= !1; // 2D mapping: low bit ignored
                 }
                 tn &= 0x3FF;
-                let ta = tile_base + ((tn * 32) % tile_area);
+                // 256-color tiles are 64 bytes (8 rows x 8 bytes); 4bpp
+                // tiles are 32 bytes -- same stride rule as render_text_bg.
+                // Pre-fix every c256 sprite read tn*32, i.e. the second
+                // tile of a sprite came from the first tile's data.
+                let ta = tile_base + ((tn * (if c256 { 64 } else { 32 })) % tile_area);
                 let mut lx = pxl % 8;
                 let mut ly = py % 8;
                 if hflip {

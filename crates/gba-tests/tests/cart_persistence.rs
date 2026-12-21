@@ -6,7 +6,9 @@
 //! `gba_cli --rom tests/roms/cart_<m>.gba --frames 10 --sav <tmp> --png ...`,
 //! pixel p{120,20}):
 //!   fresh  = srgb(0,255,0)  -> RGB555 word 0x03E0 (g5=31)
-//!   reload = srgb(0,0,255)  -> RGB555 word 0x001F (b5=31)
+//!   reload = srgb(0,0,255)  -> BGR555 word 0x001F (r5=31; the ROM paints
+//!     bits 0-4, which are RED in BGR555 -- the 'BLUE' acceptance name
+//!     came from the swapped-channel C++ converter)
 //! FRAMES=10 like the C++ default (run-tests.sh FRAMES:-10). The C++
 //! acceptance is one GREEN/BLUE pixel pair per media (run-tests.sh lines
 //! 94-104); this harness checks 5 per media (15 total): fresh pixel,

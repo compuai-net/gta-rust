@@ -11,7 +11,7 @@ const TESTS_BASE: u32 = 0x0200_A004;
 const CASES_BASE: u32 = 0x0200_0000;
 const DET_TEST: u32 = 0x0200_A818;
 fn rgb555(v: u32) -> [u8; 3] {
-    let (r5, g5, b5) = ((v >> 10) & 0x1F, (v >> 5) & 0x1F, v & 0x1F);
+    let (r5, g5, b5) = (v & 0x1F, (v >> 5) & 0x1F, (v >> 10) & 0x1F);
     [((r5 << 3) | (r5 >> 2)) as u8, ((g5 << 3) | (g5 >> 2)) as u8, ((b5 << 3) | (b5 >> 2)) as u8]
 }
 fn main() {

@@ -16,6 +16,21 @@ const PAL: u32 = 0x0500_0000;
 const RED: u16 = 0x001F; // RGB555 red
 const GREEN: u16 = 0x03E0; // RGB555 green
 
+/// Run a test body on a big-stack thread. `Bus` alone is ~427 KiB
+/// (EWRAM + IWRAM + VRAM + BIOS) and `render_line` adds per-line arrays,
+/// so holding a `Bus` on the test harness's default 1 MiB thread stack
+/// overflows it (STATUS_STACK_OVERFLOW on Windows) -- the same reason
+/// gba-cli's `main` runs on a 256 MiB thread. Panics propagate via join.
+fn run_big_stack(f: impl FnOnce() + Send + 'static) {
+    let child = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn big-stack test thread");
+    if child.join().is_err() {
+        panic!("big-stack test thread panicked");
+    }
+}
+
 fn setup() -> (Bus, Ppu) {
     let mut b = Bus::new();
     // Mode 0 + OBJ master enable (DISPCNT bit 12) + 1D tile mapping (bit 6): tile order is row-major, so a 16x16 sprite uses tiles 2,3 / 4,5.
@@ -49,51 +64,89 @@ fn px(ppu: &Ppu, line: i32, x: i32) -> u32 {
 }
 
 #[test]
-fn hflip_mirrors_tile_order_not_just_pixels() {
-    let (mut b, mut ppu) = setup();
-    // 16x8 sprite (shape 0, size 1): tiles 2 (left) + 3 (right).
-    set_sprite(&mut b, 10, 0, 0, 1, 0, 2);
-    ppu.render_line_now(&b, 0);
-    assert_eq!(px(&ppu, 0, 10), RED as u32, "unflipped left half = tile 2");
-    assert_eq!(px(&ppu, 0, 17), RED as u32, "unflipped left half, last px");
-    assert_eq!(px(&ppu, 0, 18), GREEN as u32, "unflipped right half = tile 3");
+fn c256_tiles_use_64_byte_stride() {
+    run_big_stack(|| {
+        let mut b = Bus::new();
+        // Mode 0 + OBJ master enable + 1D tile mapping.
+        b.write16(DISPCNT, 0x1040, 0);
+        // 256-color OBJ palette: idx 1 -> red, idx 2 -> green.
+        b.write16(PAL + 0x200 + 2, RED, 0);
+        b.write16(PAL + 0x200 + 4, GREEN, 0);
+        // Tile 0 (64 B at VRAM 0x10000) = all idx 1 (red),
+        // tile 2 (64 B at VRAM 0x10080) = all idx 2 (green).
+        // With the pre-fix tn*32 stride, tile 2 was read at +0x40, i.e.
+        // the second half of tile 0, so the right half stayed red.
+        for byte in 0..64 {
+            b.write8(VRAM + 0x10000 + byte, 1, 0);
+            b.write8(VRAM + 0x10080 + byte, 2, 0);
+        }
+        // 16x8 sprite, 256-color (attr0 bit 13), tile 0 -> tiles 0 (left) + 2 (right).
+        let a0 = 0u16 | (1 << 14) | (1 << 13);
+        let a1 = 10u16 | (1 << 14);
+        let a2 = 0u16;
+        b.write16(OAM, a0, 0);
+        b.write16(OAM + 2, a1, 0);
+        b.write16(OAM + 4, a2, 0);
+        let mut ppu = Ppu::new();
+        ppu.render_line_now(&b, 0);
+        assert_eq!(px(&ppu, 0, 10), RED as u32, "left half = tile 0");
+        assert_eq!(px(&ppu, 0, 18), GREEN as u32, "right half = tile 2 (64-byte stride)");
+        assert_eq!(px(&ppu, 0, 25), GREEN as u32, "right half, last px");
+    });
+}
 
-    // HFlip: tile order must reverse -- left half shows tile 3 (green).
-    set_sprite(&mut b, 10, 0, 0, 1, 0x1000, 2);
-    ppu.render_line_now(&b, 0);
-    assert_eq!(px(&ppu, 0, 10), GREEN as u32, "hflipped left half = tile 3");
-    assert_eq!(px(&ppu, 0, 17), GREEN as u32, "hflipped left half, last px");
-    assert_eq!(px(&ppu, 0, 18), RED as u32, "hflipped right half = tile 2");
-    assert_eq!(px(&ppu, 0, 25), RED as u32, "hflipped right half, last px");
+#[test]
+fn hflip_mirrors_tile_order_not_just_pixels() {
+    run_big_stack(|| {
+        let (mut b, mut ppu) = setup();
+        // 16x8 sprite (shape 0, size 1): tiles 2 (left) + 3 (right).
+        set_sprite(&mut b, 10, 0, 0, 1, 0, 2);
+        ppu.render_line_now(&b, 0);
+        assert_eq!(px(&ppu, 0, 10), RED as u32, "unflipped left half = tile 2");
+        assert_eq!(px(&ppu, 0, 17), RED as u32, "unflipped left half, last px");
+        assert_eq!(px(&ppu, 0, 18), GREEN as u32, "unflipped right half = tile 3");
+
+        // HFlip: tile order must reverse -- left half shows tile 3 (green).
+        set_sprite(&mut b, 10, 0, 0, 1, 0x1000, 2);
+        ppu.render_line_now(&b, 0);
+        assert_eq!(px(&ppu, 0, 10), GREEN as u32, "hflipped left half = tile 3");
+        assert_eq!(px(&ppu, 0, 17), GREEN as u32, "hflipped left half, last px");
+        assert_eq!(px(&ppu, 0, 18), RED as u32, "hflipped right half = tile 2");
+        assert_eq!(px(&ppu, 0, 25), RED as u32, "hflipped right half, last px");
+    });
 }
 
 #[test]
 fn vflip_mirrors_tile_rows() {
-    let (mut b, mut ppu) = setup();
-    // 8x16 sprite (shape 2 vertical, size 0): 1D tile grid is
-    // row-major -> tile 2 on top, tile 3 below.
-    set_sprite(&mut b, 10, 0, 2, 0, 0, 2);
-    ppu.render_line_now(&b, 0);
-    assert_eq!(px(&ppu, 0, 10), RED as u32, "unflipped top = tile 2");
-    ppu.render_line_now(&b, 8);
-    assert_eq!(px(&ppu, 8, 10), GREEN as u32, "unflipped bottom = tile 3");
+    run_big_stack(|| {
+        let (mut b, mut ppu) = setup();
+        // 8x16 sprite (shape 2 vertical, size 0): 1D tile grid is
+        // row-major -> tile 2 on top, tile 3 below.
+        set_sprite(&mut b, 10, 0, 2, 0, 0, 2);
+        ppu.render_line_now(&b, 0);
+        assert_eq!(px(&ppu, 0, 10), RED as u32, "unflipped top = tile 2");
+        ppu.render_line_now(&b, 8);
+        assert_eq!(px(&ppu, 8, 10), GREEN as u32, "unflipped bottom = tile 3");
 
-    // VFlip: top row becomes tile 3.
-    set_sprite(&mut b, 10, 0, 2, 0, 0x2000, 2);
-    ppu.render_line_now(&b, 0);
-    assert_eq!(px(&ppu, 0, 10), GREEN as u32, "vflipped top = tile 3");
-    ppu.render_line_now(&b, 8);
-    assert_eq!(px(&ppu, 8, 10), RED as u32, "vflipped bottom = tile 2");
+        // VFlip: top row becomes tile 3.
+        set_sprite(&mut b, 10, 0, 2, 0, 0x2000, 2);
+        ppu.render_line_now(&b, 0);
+        assert_eq!(px(&ppu, 0, 10), GREEN as u32, "vflipped top = tile 3");
+        ppu.render_line_now(&b, 8);
+        assert_eq!(px(&ppu, 8, 10), RED as u32, "vflipped bottom = tile 2");
+    });
 }
 
 #[test]
 fn hflip_vflip_combined() {
-    let (mut b, mut ppu) = setup();
-    // 16x16 sprite, both flips: top-left pixel must be tile 3 (bottom-right
-    // tile of the unflipped sprite).
-    set_sprite(&mut b, 10, 0, 0, 1, 0x3000, 2);
-    ppu.render_line_now(&b, 0);
-    assert_eq!(px(&ppu, 0, 10), GREEN as u32, "both flips: top-left = tile 3");
-    ppu.render_line_now(&b, 8);
-    assert_eq!(px(&ppu, 8, 10), GREEN as u32, "both flips: bottom-left = tile 3");
+    run_big_stack(|| {
+        let (mut b, mut ppu) = setup();
+        // 16x16 sprite, both flips: top-left pixel must be tile 3 (bottom-right
+        // tile of the unflipped sprite).
+        set_sprite(&mut b, 10, 0, 0, 1, 0x3000, 2);
+        ppu.render_line_now(&b, 0);
+        assert_eq!(px(&ppu, 0, 10), GREEN as u32, "both flips: top-left = tile 3");
+        ppu.render_line_now(&b, 8);
+        assert_eq!(px(&ppu, 8, 10), GREEN as u32, "both flips: bottom-left = tile 3");
+    });
 }

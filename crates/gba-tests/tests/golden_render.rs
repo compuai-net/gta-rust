@@ -4,8 +4,8 @@
 //! with `gba_cli --frames 10 --png ...` (scripts/run-tests.sh, FRAMES=10).
 //! This harness re-renders the same ROMs for the same 10 frames in Rust and
 //! compares the RGB888 stream produced with the EXACT conversion the C++
-//! CLI uses (src/cli/main.cpp `rgb555_to_rgb888`: R = bits 10-14,
-//! G = bits 5-9, B = bits 0-4, each 5->8 bits via `(x5 << 3) | (x5 >> 2)`)
+//! CLI uses (src/cli/main.cpp `rgb555_to_rgb888`: R = bits 0-4,
+//! G = bits 5-9, B = bits 10-14, each 5->8 bits via `(x5 << 3) | (x5 >> 2)`)
 //! against raw golden dumps `golden/<name>.rgb` (240*160*3 bytes).
 //!
 //! The raw dumps were produced from the committed golden PNGs with
@@ -33,11 +33,11 @@ const FB_W: usize = 240;
 const FB_H: usize = 160;
 
 /// C++ src/cli/main.cpp rgb555_to_rgb888 -- 1:1 port (GBATEK BGR555:
-/// blue = bits 0-4, green = 5-9, red = 10-14).
+/// red = bits 0-4, green = 5-9, blue = 10-14).
 fn rgb555_to_rgb888(v: u32, dst: &mut [u8; 3]) {
-    let r5 = (v >> 10) & 0x1F;
+    let r5 = v & 0x1F;
     let g5 = (v >> 5) & 0x1F;
-    let b5 = v & 0x1F;
+    let b5 = (v >> 10) & 0x1F;
     dst[0] = ((r5 << 3) | (r5 >> 2)) as u8;
     dst[1] = ((g5 << 3) | (g5 >> 2)) as u8;
     dst[2] = ((b5 << 3) | (b5 >> 2)) as u8;

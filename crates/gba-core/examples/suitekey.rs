@@ -26,9 +26,9 @@ const SCREEN_OFF: u32 = 0xAA30; // st.screen: 0 = home, 1 = detail
 const SEL_OFF: u32 = 0xAA34; // st.sel: home list row index
 
 fn rgb555_to_rgb888(v: u32) -> [u8; 3] {
-    let r5 = (v >> 10) & 0x1F;
+    let r5 = v & 0x1F;
     let g5 = (v >> 5) & 0x1F;
-    let b5 = v & 0x1F;
+    let b5 = (v >> 10) & 0x1F;
     [
         ((r5 << 3) | (r5 >> 2)) as u8,
         ((g5 << 3) | (g5 >> 2)) as u8,

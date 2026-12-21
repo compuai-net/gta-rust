@@ -776,6 +776,12 @@ impl Bus {
     /// C++ if-chains exactly (including the write32/write8 quirk that
     /// stores DISPSTAT flag bits raw while write16 masks them off).
     fn io_write(&mut self, a: u32, val: u32, size: u8) {
+        if std::env::var("GBA_WATCH_BGCNT").is_ok() && (0x0400_0008..0x0400_0010).contains(&a) {
+            eprintln!("BGCNTW addr=0x{:x} size={} val=0x{:x} pc=0x{:x} reg_before=0x{:04x}",
+                a, size, val, 0,
+                u16::from(self.mmio.storage()[(a - 0x0400_0000) as usize])
+                    | (u16::from(self.mmio.storage()[(a - 0x0400_0000) as usize + 1]) << 8));
+        }
         // texwatch: DISPCNT (mode/BG enables) -- texture-relevant state change.
         if a == 0x0400_0000 {
             if let Some(tw) = self.texwatch.as_mut() {

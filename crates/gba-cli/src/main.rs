@@ -54,13 +54,15 @@ fn usage() {
 }
 
 /// RGB555 (GBA framebuffer/palette word) -> RGB888 triple. The GBA stores
-/// 15-bit colour as R bits 10-14, G bits 5-9, B bits 0-4 (GBATEK BGR555 --
-/// der alte C++-Vertauschungs-Fix darf sich hier nicht wieder einschleichen:
-/// Rot = Bits 10-14, Blau = Bits 0-4).
+/// 15-bit colour as B bits 0-4, G bits 5-9, R bits 10-14 (GBATEK BGR555).
+/// NOTE: R and B were swapped here for a long time (the 2026-12-13
+/// 'fix' got it backwards) -- orange sprites rendered blue. Correct
+/// mapping: R = bits 0-4, G = bits 5-9, B = bits 10-14 (see PPU
+/// apply_fade / obj_flip_test RED=0x001F).
 fn rgb555_to_rgb888(v: u32, dst: &mut [u8; 3]) {
-    let r5 = (v >> 10) & 0x1F;
+    let r5 = v & 0x1F;
     let g5 = (v >> 5) & 0x1F;
-    let b5 = v & 0x1F;
+    let b5 = (v >> 10) & 0x1F;
     dst[0] = ((r5 << 3) | (r5 >> 2)) as u8;
     dst[1] = ((g5 << 3) | (g5 >> 2)) as u8;
     dst[2] = ((b5 << 3) | (b5 >> 2)) as u8;
