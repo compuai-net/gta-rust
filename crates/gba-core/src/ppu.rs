@@ -75,6 +75,8 @@
 //! The rendering helpers are free functions over `(bus, arrays)` so the
 //! framebuffer row (`&mut self.fb`) stays the only mutable PPU borrow.
 
+use std::io::Write as _;
+
 use crate::bus::Bus;
 
 /// Cycles per scanline (308 dots * 4 master clocks). C++ `kLineCycles`.
@@ -244,6 +246,29 @@ impl Ppu {
         // only; the flag itself is set two cycles later, in all lines).
         if self.line < K_VBLANK_LINE {
             let line = self.line;
+            // Env-gated per-line state snapshot (GBA_DUMP_LINE=<path>:<line>):
+            // dump VRAM/OAM/palette/IO exactly as this line is about to render.
+            if let Ok(spec) = std::env::var("GBA_DUMP_LINE") {
+                if let Some((path, want)) = spec.rsplit_once(':') {
+                    if want.parse::<i32>().map_or(false, |w| w == line) {
+                        // Raw-array snapshot (no read32/dma_drain side
+                        // effects): exactly the state render_line reads.
+                        let mut buf: Vec<u8> = Vec::new();
+                        buf.extend_from_slice(bus.iwram_bytes());
+                        buf.extend_from_slice(bus.ewram_bytes());
+                        buf.extend_from_slice(bus.vram_bytes());
+                        buf.extend_from_slice(bus.oam_bytes());
+                        for &w in bus.palette_words() {
+                            buf.extend_from_slice(&w.to_le_bytes());
+                        }
+                        buf.extend_from_slice(bus.io_bytes().get(..0x400).unwrap_or(&[]));
+                        if let Ok(mut f) = std::fs::File::create(path) {
+                            let _ = f.write_all(&buf);
+                            eprintln!("dump: wrote {} (line {})", path, line);
+                        }
+                    }
+                }
+            }
             self.render_line(bus, line);
             // HBlank IRQ (enable = DISPSTAT bit 4) in visible lines only.
             if io16(bus, 0x04) & 0x0010 != 0 {
@@ -794,8 +819,17 @@ fn render_objs(
                 if !wm[sxu].obj {
                     continue;
                 }
-                let tx = pxl / 8;
-                let ty = py / 8;
+                // GBATEK: HFlip/VFlip mirror the WHOLE sprite, so the
+                // tile index must be mirrored too (not just lx/ly inside
+                // the 8x8 tile). Previously each tile was mirrored in
+                // place but tile order stayed L->R, so a flipped sprite
+                // rendered as two halves both facing the wrong way.
+                let hflip = a1 & 0x1000 != 0;
+                let vflip = a1 & 0x2000 != 0;
+                let wt_i = (w / 8) as i32;
+                let ht_i = (h / 8) as i32;
+                let tx = if hflip { wt_i - 1 - (pxl / 8) } else { pxl / 8 };
+                let ty = if vflip { ht_i - 1 - (py / 8) } else { py / 8 };
                 let mut tn: u32;
                 if !mapping_1d {
                     tn = tile + tx as u32 * step_h + ty as u32 * 32;
@@ -809,10 +843,10 @@ fn render_objs(
                 let ta = tile_base + ((tn * 32) % tile_area);
                 let mut lx = pxl % 8;
                 let mut ly = py % 8;
-                if a1 & 0x1000 != 0 {
+                if hflip {
                     lx = 7 - lx; // bit 12: horizontal flip
                 }
-                if a1 & 0x2000 != 0 {
+                if vflip {
                     ly = 7 - ly; // bit 13: vertical flip
                 }
                 let idx = if c256 {
