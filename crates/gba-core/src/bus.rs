@@ -576,6 +576,14 @@ impl Bus {
     pub fn palette_words(&self) -> &[u16] {
         &self.palette
     }
+    /// IWRAM bytes (raw, no drain side effects).
+    pub fn iwram_bytes(&self) -> &[u8] {
+        &self.iwram
+    }
+    /// EWRAM bytes (raw, no drain side effects).
+    pub fn ewram_bytes(&self) -> &[u8] {
+        &self.ewram
+    }
     /// VRAM bytes (C++ `Bus::vram()`).
     pub fn vram_bytes(&self) -> &[u8] {
         &self.vram
@@ -1331,6 +1339,9 @@ impl Bus {
             self.palette[idx] = v as u16;
             self.palette[idx + 1] = (v >> 16) as u16;
         } else if is_vram(a) {
+            if std::env::var("GBA_WATCH_VRAM").is_ok() {
+                eprintln!("VRAM32W addr=0x{:x} val=0x{:x} pc=0x{:x} dma={}", a, v, pc, self.dma_running);
+            }
             put_word(&mut self.vram, (a - 0x0600_0000) as usize, v);
         } else if is_oam(a) {
             put_word(&mut self.oam, (a & 0x3FF) as usize, v);
@@ -1376,6 +1387,9 @@ impl Bus {
         } else if is_palette(a) {
             self.palette[((a & 0x3FE) >> 1) as usize] = v;
         } else if is_vram(a) {
+            if std::env::var("GBA_WATCH_VRAM").is_ok() {
+                eprintln!("VRAM16W addr=0x{:x} val=0x{:x} pc=0x{:x} dma={}", a, v, pc, self.dma_running);
+            }
             put_half(&mut self.vram, (a - 0x0600_0000) as usize, v);
         } else if is_oam(a) {
             put_half(&mut self.oam, (a & 0x3FF) as usize, v);

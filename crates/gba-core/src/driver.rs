@@ -168,6 +168,35 @@ pub fn parse_key_script(spec: &str) -> std::result::Result<Vec<(u64, u16, u64)>,
 }
 
 /// The full run, mirroring C++ `gba_run` step for step. Returns the exit
+/// Env-gated raw state dump (IWRAM+EWRAM+VRAM+OAM+Palette+IO), shared by
+/// the post-run `GBA_DUMP_MEM` dump and the pre-frame `GBA_DUMP_FRAME`
+/// snapshot. IO tail appended after the five memory ranges so older
+/// decoders keep their offsets.
+fn dump_state(m: &mut crate::machine::Machine, path: &str) {
+    let ranges: [(u32, u32); 5] = [
+        (0x0300_0000, 0x0000_8000), // IWRAM (32K)
+        (0x0200_0000, 0x0004_0000), // EWRAM (256K)
+        (0x0600_0000, 0x0001_8000), // VRAM (96K)
+        (0x0700_0000, 0x0000_0400), // OAM (1K)
+        (0x0500_0000, 0x0000_0400), // Palette (1K)
+    ];
+    let mut buf: Vec<u8> = Vec::new();
+    for &(base, len) in &ranges {
+        for off in (0..len).step_by(4) {
+            let w = m.bus.read32(base + off, 0, false);
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    buf.extend_from_slice(m.bus.io_bytes().get(..0x400).unwrap_or(&[]));
+    match std::fs::File::create(path) {
+        Ok(mut f) => {
+            let _ = f.write_all(&buf);
+            eprintln!("dump: wrote {} (IWRAM 32K + EWRAM 256K + IO)", path);
+        }
+        Err(_) => eprintln!("dump: cannot open {}", path),
+    }
+}
+
 /// code (0 ok, 1 ROM load failure, 2 EWRAM self-test mismatch, 3 state I/O,
 /// 4 bad key script, 5 emulator panic -- guard dump written, 6 guard hard
 /// trigger -- dump written) and fills `res` (the C++ out-parameter).
@@ -442,6 +471,15 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
                     m.bus.set_key(mask, false);
                 }
             }
+            // Env-gated pre-frame state snapshot (GBA_DUMP_FRAME=<path>:<frame>):
+            // dump the VRAM/OAM/IO state exactly as the next frame renders it.
+            if let Ok(spec) = std::env::var("GBA_DUMP_FRAME") {
+                if let Some((path, frame)) = spec.rsplit_once(':') {
+                    if frame.parse::<u64>().map_or(false, |want| want == f as u64) {
+                        dump_state(&mut m, path);
+                    }
+                }
+            }
             let end = ((f + 1) * K_FRAME_CYCLES).min(budget);
             m.run_to_cycle(end, hb_every);
             if cfg.wav_full {
@@ -453,30 +491,10 @@ pub fn gba_run(cfg: &Config, res: &mut Result) -> i32 {
     let real_seconds = t_start.elapsed().as_secs_f64();
     let cycles = m.cpu.cycles;
 
-    // --- env-gated raw memory dump (IWRAM+EWRAM+VRAM+OAM+Palette) ---
+    // --- env-gated raw memory dump (IWRAM+EWRAM+VRAM+OAM+Palette+IO) ---
     if let Ok(dpath) = std::env::var("GBA_DUMP_MEM") {
         if !dpath.is_empty() {
-            let ranges: [(u32, u32); 5] = [
-                (0x0300_0000, 0x0000_8000), // IWRAM (32K)
-                (0x0200_0000, 0x0004_0000), // EWRAM (256K)
-                (0x0600_0000, 0x0001_8000), // VRAM (96K)
-                (0x0700_0000, 0x0000_0400), // OAM (1K)
-                (0x0500_0000, 0x0000_0400), // Palette (1K)
-            ];
-            let mut buf: Vec<u8> = Vec::new();
-            for &(base, len) in &ranges {
-                for off in (0..len).step_by(4) {
-                    let w = m.bus.read32(base + off, 0, false);
-                    buf.extend_from_slice(&w.to_le_bytes());
-                }
-            }
-            match std::fs::File::create(&dpath) {
-                Ok(mut f) => {
-                    let _ = f.write_all(&buf);
-                    eprintln!("dump: wrote {} (IWRAM 32K + EWRAM 256K)", dpath);
-                }
-                Err(_) => eprintln!("dump: cannot open {}", dpath),
-            }
+            dump_state(&mut m, &dpath);
         }
     }
 

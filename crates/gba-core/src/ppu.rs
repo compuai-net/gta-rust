@@ -159,6 +159,25 @@ impl Default for Ppu {
     }
 }
 
+
+/// Raw-array state snapshot for the GBA_DUMP_LINE[_POST] hooks (no
+/// read32/dma_drain side effects): exactly the state render_line reads.
+fn dump_line_snapshot(bus: &Bus, path: &str, line: i32, when: &str) {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(bus.iwram_bytes());
+    buf.extend_from_slice(bus.ewram_bytes());
+    buf.extend_from_slice(bus.vram_bytes());
+    buf.extend_from_slice(bus.oam_bytes());
+    for &w in bus.palette_words() {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    buf.extend_from_slice(bus.io_bytes().get(..0x400).unwrap_or(&[]));
+    if let Ok(mut f) = std::fs::File::create(path) {
+        let _ = f.write_all(&buf);
+        eprintln!("dump: wrote {} (line {} {})", path, line, when);
+    }
+}
+
 impl Ppu {
     pub fn new() -> Self {
         Ppu {
@@ -248,24 +267,14 @@ impl Ppu {
             let line = self.line;
             // Env-gated per-line state snapshot (GBA_DUMP_LINE=<path>:<line>):
             // dump VRAM/OAM/palette/IO exactly as this line is about to render.
+            // GBA_DUMP_LINE_POST=<path>:<line> takes the same snapshot AFTER
+            // render_line (and after the HBlank IRQ), so a diff against the
+            // pre-render dump reveals mid-line IO/VRAM writes (HBlank DMA,
+            // IRQ handlers) that change what the next line sees.
             if let Ok(spec) = std::env::var("GBA_DUMP_LINE") {
                 if let Some((path, want)) = spec.rsplit_once(':') {
                     if want.parse::<i32>().map_or(false, |w| w == line) {
-                        // Raw-array snapshot (no read32/dma_drain side
-                        // effects): exactly the state render_line reads.
-                        let mut buf: Vec<u8> = Vec::new();
-                        buf.extend_from_slice(bus.iwram_bytes());
-                        buf.extend_from_slice(bus.ewram_bytes());
-                        buf.extend_from_slice(bus.vram_bytes());
-                        buf.extend_from_slice(bus.oam_bytes());
-                        for &w in bus.palette_words() {
-                            buf.extend_from_slice(&w.to_le_bytes());
-                        }
-                        buf.extend_from_slice(bus.io_bytes().get(..0x400).unwrap_or(&[]));
-                        if let Ok(mut f) = std::fs::File::create(path) {
-                            let _ = f.write_all(&buf);
-                            eprintln!("dump: wrote {} (line {})", path, line);
-                        }
+                        dump_line_snapshot(bus, path, line, "pre");
                     }
                 }
             }
@@ -273,6 +282,13 @@ impl Ppu {
             // HBlank IRQ (enable = DISPSTAT bit 4) in visible lines only.
             if io16(bus, 0x04) & 0x0010 != 0 {
                 bus.raise_irq(0x0002);
+            }
+            if let Ok(spec) = std::env::var("GBA_DUMP_LINE_POST") {
+                if let Some((path, want)) = spec.rsplit_once(':') {
+                    if want.parse::<i32>().map_or(false, |w| w == line) {
+                        dump_line_snapshot(bus, path, line, "post");
+                    }
+                }
             }
         }
     }
