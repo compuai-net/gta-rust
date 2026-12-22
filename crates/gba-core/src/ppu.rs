@@ -36,8 +36,10 @@
 //!     WIN1H/V, WININ/WINOUT masks; WIN0 > WIN1 > outside priority; a layer
 //!     shows only if BOTH its DISPCNT master bit and the region mask bit).
 //!   - Color special effects -- brightness increase/decrease (BLDCNT mode
-//!     2/3 + BLDY EVY 0..16), gated by the region effect bit; backdrop
-//!     (BD 1st-target bit 5) included.
+//!     2/3 + BLDY EVY 0..16) and alpha blending (mode 1, BLDCNT target-1
+//!     over target-2 with BLDALPHA weights, mGBA `mColorMix5Bit`),
+//!     gated by the region effect bit; backdrop (BD 1st-target bit 5)
+//!     included.
 //!   - Affine BG2/BG3 (modes 1/2): A-D matrices (s16 Q8.8), reference points
 //!     (s32, bits 0-27), per-scanline origin = ref + line*(dmx,dmy), 1-byte
 //!     map entries, 8bpp tiles, overflow wraparound (BGCNT bit 13) or
@@ -47,9 +49,8 @@
 //!     modes 3-5 -> 0x14000/16K; `tileBase + (Nr*tileBytes % areaSize)`.
 //!
 //! NOT implemented (C++ documented deviations, kept): OBJ-window region
-//! (DISPCNT bit 15 -- its pixels fall through to the outside region), alpha
-//! blending (BLDCNT mode 1) + semi-transparent OBJs, mosaic, OBJ attr0 bit 8
-//! (rotation/scaling) skipped, mid-frame reference-point latching (pure
+//! (DISPCNT bit 15 -- its pixels fall through to the outside region),
+//! mosaic, mid-frame reference-point latching (pure
 //! per-line model), CPU access windows (DISPCNT bit 5) not enforced, bitmap
 //! layers get priority 3, mode-4 "OBJs behind bitmap" nuance not modelled,
 //! out-of-range map/char addresses wrap within the flat 96K VRAM.
@@ -117,6 +118,20 @@ pub struct BgPixel {
     pub opaque: bool,
     pub prio: u8,
     pub col: u16,
+    /// BLDCNT mode-1 alpha-blending target-1 (bits 0-3) of the winning
+    /// layer for this pixel (mGBA `FLAG_TARGET_1`).
+    pub t1: bool,
+    /// BLDCNT mode-1 alpha-blending target-2 (bits 8-11) of the winning
+    /// layer for this pixel (mGBA `FLAG_TARGET_2`).
+    pub t2: bool,
+    /// Runner-up layer (the layer beneath the winner) -- needed to blend
+    /// when the winner is target-1 and the runner-up is target-2
+    /// (mGBA keeps both in the row flags). `run_opaque` is false when
+    /// nothing was drawn beneath the winner.
+    pub run_opaque: bool,
+    pub run_prio: u8,
+    pub run_col: u16,
+    pub run_t2: bool,
 }
 
 /// OBJ merge state per pixel (C++ `renderObjs::ObjPx`).
@@ -125,6 +140,10 @@ struct ObjPx {
     drawn: bool,
     prio: u8,
     col: u16,
+    /// Alpha-blending target-1 of this OBJ pixel (mGBA `FLAG_TARGET_1`):
+    /// BLDCNT bit 4 (target-1 OBJ) in mode 1, or an OBJ with mode 1
+    /// (semi-transparent).
+    pub t1: bool,
 }
 
 /// Size table (GBATEK): shape 0=square, 1=horizontal, 2=vertical.
@@ -368,6 +387,12 @@ impl Ppu {
             opaque: false,
             prio: 3,
             col: 0,
+            t1: false,
+            t2: false,
+            run_opaque: false,
+            run_prio: 3,
+            run_col: 0,
+            run_t2: false,
         }; FB_W];
 
         if mode == 0 {
@@ -562,6 +587,58 @@ fn apply_fade(col: u16, mode: i32, evy: i32) -> u16 {
     ((b << 10) | (g << 5) | r) as u16
 }
 
+/// mGBA `mColorMix5Bit` (include/mgba-util/image.h, COLOR_16_BIT /
+/// 5-5-5 build): per-channel weighted average, weights clamped by the
+/// caller, integer division by 16, channels saturated at 31. The
+/// overflow-clamp branches in the C code can only fire when the weights
+/// sum to more than 16 (GBATEK alpha weights can sum to 32), so they are
+/// kept as exact saturations here.
+fn mix5bit(wa: i32, a: u16, wb: i32, b: u16) -> u16 {
+    let mix = |x: u16, y: u16, shift: u32| -> u16 {
+        let mut v = ((((x >> shift) & 0x1F) as i32 * wa + ((y >> shift) & 0x1F) as i32 * wb) / 16)
+            .clamp(0, 31);
+        v = v & 0x1F;
+        (v << shift) as u16
+    };
+    mix(a, b, 0) | mix(a, b, 5) | mix(a, b, 10)
+}
+
+/// Read the BLDCNT / BLDALPHA registers and derive the alpha-blend
+/// parameters for this line (mGBA `WriteBLDCNT` / `GBA_REG_BLDALPHA`):
+/// weights are clamped to 16. `t1`/`t2` are the 6-bit target masks
+/// (bits 0-5: BG0-3, OBJ, backdrop) of the 1st / 2nd target groups.
+/// `alpha` is true only for BLDCNT mode 1; modes 2/3 (brightness) are
+/// handled separately by `apply_fade`.
+struct Blend {
+    alpha: bool,
+    blda: i32,
+    bldb: i32,
+    t1: u16,
+    t2: u16,
+}
+fn blend_state(bus: &Bus) -> Blend {
+    let bldcnt = io16(bus, 0x50);
+    let bld = io16(bus, 0x52);
+    let mut blda = (bld & 0x1F) as i32;
+    let mut bldb = ((bld >> 8) & 0x1F) as i32;
+    if blda > 16 { blda = 16; }
+    if bldb > 16 { bldb = 16; }
+    Blend {
+        alpha: ((bldcnt >> 6) & 3) == 1,
+        blda,
+        bldb,
+        t1: bldcnt & 0x3F,
+        t2: (bldcnt >> 8) & 0x3F,
+    }
+}
+/// Target-1 membership of BG `bg` (bits 0-3) / OBJ (bit 4) / backdrop (bit 5).
+fn blend_t1(bl: &Blend, layer: u32) -> bool {
+    bl.alpha && (bl.t1 >> layer) & 1 != 0
+}
+fn blend_t2(bl: &Blend, layer: u32) -> bool {
+    bl.alpha && (bl.t2 >> layer) & 1 != 0
+}
+
 /// C++ `Ppu::renderTextBg`.
 fn render_text_bg(bus: &Bus, bg: i32, line: i32, wm: &[WinMask; FB_W], px: &mut [BgPixel; FB_W]) {
     let dc = io16(bus, 0x00);
@@ -592,6 +669,10 @@ fn render_text_bg(bus: &Bus, bg: i32, line: i32, wm: &[WinMask; FB_W], px: &mut 
         evy = 16;
     }
     let do_fade = is_tgt && (fmode == 2 || fmode == 3);
+    // Alpha blending (BLDCNT mode 1) target flags of this layer.
+    let bl = blend_state(bus);
+    let bg_t1 = blend_t1(&bl, bg as u32);
+    let bg_t2 = blend_t2(&bl, bg as u32);
 
     for (sx, slot_wm) in wm.iter().enumerate() {
         // The pixel's window region must allow this BG.
@@ -657,11 +738,21 @@ fn render_text_bg(bus: &Bus, bg: i32, line: i32, wm: &[WinMask; FB_W], px: &mut 
         }
         // Merge: strictly higher priority wins; equal -> lower BG number
         // (scanned first) wins (GBATEK: BG0 highest ... BG3 lowest).
+        // The displaced layer is kept as the runner-up so alpha blending
+        // can mix the winner over it (mGBA keeps both flags in the row).
         let p = &mut px[sx];
         if !p.opaque || prio < p.prio as i32 {
+            if p.opaque {
+                p.run_opaque = true;
+                p.run_prio = p.prio;
+                p.run_col = p.col;
+                p.run_t2 = p.t2;
+            }
             p.opaque = true;
             p.prio = prio as u8;
             p.col = col;
+            p.t1 = bg_t1;
+            p.t2 = bg_t2;
         }
     }
 }
@@ -708,6 +799,10 @@ fn render_affine_bg(bus: &Bus, bg: i32, line: i32, wm: &[WinMask; FB_W], px: &mu
         evy = 16;
     }
     let do_fade = is_tgt && (fmode == 2 || fmode == 3);
+    // Alpha blending (BLDCNT mode 1) target flags of this layer.
+    let bl = blend_state(bus);
+    let bg_t1 = blend_t1(&bl, bg as u32);
+    let bg_t2 = blend_t2(&bl, bg as u32);
 
     for (sx, slot_wm) in wm.iter().enumerate() {
         // The pixel's window region must allow this BG.
@@ -738,11 +833,20 @@ fn render_affine_bg(bus: &Bus, bg: i32, line: i32, wm: &[WinMask; FB_W], px: &mu
             col = apply_fade(col, fmode, evy);
         }
         // Merge: strictly higher priority wins; equal -> lower BG number wins.
+        // The displaced layer is kept as the runner-up for alpha blending.
         let p = &mut px[sx];
         if !p.opaque || prio < p.prio as i32 {
+            if p.opaque {
+                p.run_opaque = true;
+                p.run_prio = p.prio;
+                p.run_col = p.col;
+                p.run_t2 = p.t2;
+            }
             p.opaque = true;
             p.prio = prio as u8;
             p.col = col;
+            p.t1 = bg_t1;
+            p.t2 = bg_t2;
         }
     }
 }
@@ -775,11 +879,21 @@ fn render_objs(
     }
     let obj_fade = obj_tgt && (fmode == 2 || fmode == 3);
     let bd_fade = bd_tgt && (fmode == 2 || fmode == 3);
+    // Alpha blending (BLDCNT mode 1): OBJ target flags. A semi-transparent
+    // OBJ (attr0 bits 10-11 == 1) is always target-1 (mGBA
+    // `GBAObjAttributesAGetMode == OBJ_MODE_SEMITRANSPARENT`); any OBJ is
+    // target-1 when BLDCNT bit 4 is set. The final composite loop blends
+    // when the upper layer is target-1 and the layer beneath is target-2.
+    let bl = blend_state(bus);
+    let obj_t1_flag = blend_t1(&bl, 4);
+    let obj_t2_flag = blend_t2(&bl, 4);
+    let bd_t2_flag = blend_t2(&bl, 5);
 
     let mut opx = [ObjPx {
         drawn: false,
         prio: 3,
         col: 0,
+        t1: false,
     }; FB_W];
 
     // OBJ tile area (GBATEK): modes 0-2 -> 0x10000-0x17FFF (32K), modes 3-5
@@ -896,12 +1010,52 @@ fn render_objs(
                     o.drawn = true;
                     o.prio = prio as u8;
                     o.col = col;
+                    o.t1 = obj_t1_flag || ((a0 >> 10) & 3) == 1;
                 }
             }
         }
     }
 
     for sx in 0..FB_W {
+        // Alpha blending (mGBA `_compositeBlend*`): when the upper layer
+        // is target-1 and the layer beneath is target-2, the two colors
+        // are mixed with BLDA/BLDB instead of the upper one winning.
+        // `upper`/`lower` are (color, is_target2). The backdrop beneath
+        // a BG is target-2 via BLDCNT bit 13 (mGBA PostprocessBuffer);
+        // a BG under a target-2 backdrop is handled symmetrically by
+        // mixing the BG color over the backdrop only when the BG is
+        // target-1 and the backdrop is target-2.
+        let upper: Option<(u16, bool, bool)> = if opx[sx].drawn {
+            Some((opx[sx].col, opx[sx].t1, obj_t2_flag))
+        } else if bg_px[sx].opaque {
+            Some((bg_px[sx].col, bg_px[sx].t1, bg_px[sx].t2))
+        } else {
+            None
+        };
+        // Layer beneath the upper one: for an OBJ, the winning BG (or
+        // the backdrop); for a BG, the runner-up BG (or the backdrop).
+        let lower: Option<(u16, bool)> = if opx[sx].drawn {
+            if bg_px[sx].opaque {
+                Some((bg_px[sx].col, bg_px[sx].t2))
+            } else {
+                Some((backdrop, bd_t2_flag))
+            }
+        } else if bg_px[sx].opaque && bg_px[sx].run_opaque {
+            Some((bg_px[sx].run_col, bg_px[sx].run_t2))
+        } else if bg_px[sx].opaque {
+            Some((backdrop, bd_t2_flag))
+        } else {
+            None
+        };
+        if let (Some((ucol, ut1, _)), Some((lcol, lt2))) = (upper, lower) {
+            if ut1 && lt2 && wm[sx].effect {
+                // Upper layer is target-1 (weight BLDA), lower is
+                // target-2 (weight BLDB) -- mGBA `_compositeBlend*` /
+                // `PostprocessBuffer` argument order.
+                row[sx] = u32::from(mix5bit(bl.blda, ucol, bl.bldb, lcol));
+                continue;
+            }
+        }
         if opx[sx].drawn {
             row[sx] = u32::from(opx[sx].col);
         } else if bg_px[sx].opaque {
