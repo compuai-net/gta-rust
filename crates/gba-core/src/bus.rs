@@ -134,7 +134,12 @@ fn is_vram(a: u32) -> bool {
     (0x0600_0000..0x0601_8000).contains(&a)
 }
 fn is_oam(a: u32) -> bool {
-    (0x0700_0000..0x0700_0400).contains(&a)
+    // OAM is 1K of attributes + 1K of affine matrices (GBATEK):
+    // 0x07000000..0x070003FF attributes, 0x07000400..0x070007FF the
+    // 32 OAM matrices (pa/pb/pc/pd) used by rotation/scaling sprites.
+    // The C++ reference stores only the 1K attribute half; the Rust
+    // Bus keeps both halves so transformed sprites can be rendered.
+    (0x0700_0000..0x0700_0800).contains(&a)
 }
 fn is_rom(a: u32) -> bool {
     (0x0800_0000..0x0A00_0000).contains(&a)
@@ -213,7 +218,7 @@ pub struct Bus {
     _reserved: [u8; 0x3C00],
     palette: [u16; 0x200],
     vram: [u8; 0x18000],
-    oam: [u8; 0x400],
+    oam: [u8; 0x800],
     rom: Vec<u8>,
     trace_fn: Option<Box<MemTraceFn>>,
     apu: Option<Apu>,
@@ -273,7 +278,7 @@ impl Bus {
             _reserved: [0u8; 0x3C00],
             palette: [0u16; 0x200],
             vram: [0u8; 0x18000],
-            oam: [0u8; 0x400],
+            oam: [0u8; 0x800],
             rom: Vec::new(),
             trace_fn: None,
             apu: None,
@@ -344,10 +349,10 @@ impl Bus {
         }
         // OAM overlap?
         let olo = lo.max(0x0700_0000);
-        let ohi = hi.min(0x0700_0400);
+        let ohi = hi.min(0x0700_0800);
         if olo < ohi {
-            let a = (olo & 0x3FF) as usize;
-            let b = ((ohi & 0x3FF) as usize).max(a);
+            let a = (olo & 0x7FF) as usize;
+            let b = ((ohi & 0x7FF) as usize).max(a);
             return fnv1a64(&self.oam[a..b.min(self.oam.len())]);
         }
         0
@@ -1224,7 +1229,7 @@ impl Bus {
         } else if is_vram(a) {
             le_word(&self.vram, (a - 0x0600_0000) as usize)
         } else if is_oam(a) {
-            le_word(&self.oam, (a & 0x3FF) as usize)
+            le_word(&self.oam, (a & 0x7FF) as usize)
         } else if is_rom(a) {
             self.rom_word(a)
         } else if is_cart_sram(a) {
@@ -1272,7 +1277,7 @@ impl Bus {
         } else if is_vram(a) {
             le_word(&self.vram, (a - 0x0600_0000) as usize) as u16
         } else if is_oam(a) {
-            le_word(&self.oam, (a & 0x3FF) as usize) as u16
+            le_word(&self.oam, (a & 0x7FF) as usize) as u16
         } else if is_rom(a) {
             self.rom_word(a) as u16
         } else if is_cart_sram(a) {
@@ -1315,7 +1320,7 @@ impl Bus {
         } else if is_vram(a) {
             self.vram[(a - 0x0600_0000) as usize]
         } else if is_oam(a) {
-            self.oam[(a & 0x3FF) as usize]
+            self.oam[(a & 0x7FF) as usize]
         } else if is_rom(a) {
             self.rom_byte(a)
         } else if is_cart_sram(a) {
@@ -1360,7 +1365,7 @@ impl Bus {
             }
             put_word(&mut self.vram, (a - 0x0600_0000) as usize, v);
         } else if is_oam(a) {
-            put_word(&mut self.oam, (a & 0x3FF) as usize, v);
+            put_word(&mut self.oam, (a & 0x7FF) as usize, v);
         } else if is_cart_sram(a) {
             self.cart.sniff(a); // Step 11: media sniff (writes only)
             self.cart.write32(a, v);
@@ -1408,7 +1413,7 @@ impl Bus {
             }
             put_half(&mut self.vram, (a - 0x0600_0000) as usize, v);
         } else if is_oam(a) {
-            put_half(&mut self.oam, (a & 0x3FF) as usize, v);
+            put_half(&mut self.oam, (a & 0x7FF) as usize, v);
         } else if is_cart_sram(a) {
             self.cart.sniff(a); // Step 11
             self.cart.write16(a, v);
@@ -1453,7 +1458,7 @@ impl Bus {
         } else if is_vram(a) {
             self.vram[(a - 0x0600_0000) as usize] = v;
         } else if is_oam(a) {
-            self.oam[(a & 0x3FF) as usize] = v;
+            self.oam[(a & 0x7FF) as usize] = v;
         } else if is_cart_sram(a) {
             self.cart.sniff(a); // Step 11
             self.cart.write8(a, v);
@@ -1521,7 +1526,11 @@ impl Bus {
             w.u16(p);
         }
         w.bytes(&self.vram);
-        w.bytes(&self.oam);
+        // Only the 1K attribute half is serialized -- the blob layout
+        // stays byte-identical to the C++ golden. The affine-matrix
+        // half (0x400..0x800) is non-serialized runtime state and is
+        // zeroed on load, exactly like the DMA latch fields.
+        w.bytes(&self.oam[..0x400]);
         self.mmio.save_state(w);
         w.u8(self.halt_req as u8);
         self.dma.save_state(w);
@@ -1537,7 +1546,8 @@ impl Bus {
             self.palette[i] = r.u16();
         }
         r.bytes(&mut self.vram);
-        r.bytes(&mut self.oam);
+        r.bytes(&mut self.oam[..0x400]);
+        self.oam[0x400..].fill(0); // matrix half: non-serialized, reset
         if !self.mmio.load_state(r) {
             return false;
         }

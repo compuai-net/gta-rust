@@ -914,12 +914,12 @@ fn render_objs(
             let a0 = u16::from(o[0]) | (u16::from(o[1]) << 8);
             let a1 = u16::from(o[2]) | (u16::from(o[3]) << 8);
             let a2 = u16::from(o[4]) | (u16::from(o[5]) << 8);
-            if a0 & 0x0200 != 0 {
-                continue; // bit 9: OBJ disabled
+            if a0 & 0x0100 == 0 && a0 & 0x0200 != 0 {
+                continue; // bit 9: OBJ disabled (only when not transformed)
             }
-            if a0 & 0x0100 != 0 {
-                continue; // bit 8: rotation/scaling (skipped, C++ parity)
-            }
+            // When bit 8 is set, bit 9 is DoubleSize, not Disable.
+            // Transformed (rotation/scaling) sprites are drawn by the
+            // affine branch below; the normal branch handles the rest.
             let shape = ((a0 >> 14) & 3) as usize;
             let sc = ((a1 >> 14) & 3) as usize;
             let w = KW[shape][sc];
@@ -927,8 +927,13 @@ fn render_objs(
             if w == 0 {
                 continue; // shape 3 = prohibited
             }
-            let y = (a0 & 0xFF) as i32;
-            let x = (a1 & 0x1FF) as i32;
+            let x = ((a1 & 0x1FF) as i32) << 23 >> 23; // 9-bit signed
+            // Y wraps at 256: a sprite at y=250 with height 8 is drawn
+            // on lines 250..255 and 0..1 (mGBA CleanOAM).
+            let mut y = (a0 & 0xFF) as i32;
+            if y + h > 256 {
+                y -= 256;
+            }
             if line < y || line >= y + h {
                 continue;
             }
@@ -937,6 +942,124 @@ fn render_objs(
             let pal = ((a2 >> 12) & 0xF) as u32;
             let c256 = (a0 >> 13) & 1 != 0;
             let pbase = 0x200u32 + (if c256 { 0 } else { pal * 32 }); // palette RAM
+
+            if a0 & 0x0100 != 0 {
+                // Rotation/scaling (GBATEK "Objects"): the sprite is
+                // drawn with the affine matrix of its attr1 bits 9-13
+                // (OAM matrix table at OAM + 0x400), doubled in size
+                // when attr0 bit 9 is set. Ported 1:1 from mGBA
+                // `GBAVideoSoftwareRendererPreprocessSprite`
+                // (transformed branch).
+                let total_w = w << ((a0 >> 9) & 1);
+                let total_h = h << ((a0 >> 9) & 1);
+                let mat_idx = ((a1 >> 9) & 0x1F) as usize;
+                let mo = &oam[0x400 + mat_idx * 8..0x400 + mat_idx * 8 + 8];
+                let ma = i16::from_le_bytes([mo[0], mo[1]]) as i32;
+                let mb = i16::from_le_bytes([mo[2], mo[3]]) as i32;
+                let mc = i16::from_le_bytes([mo[4], mo[5]]) as i32;
+                let md = i16::from_le_bytes([mo[6], mo[7]]) as i32;
+                let mut in_y = line - (a0 & 0xFF) as i32;
+                if in_y < 0 {
+                    in_y += 256;
+                }
+                let mut out_x = if x > 0 { x } else { 0 };
+                let mut condition = if x + total_w < FB_W as i32 { x + total_w } else { FB_W as i32 };
+                let mut in_x = out_x - x;
+                let mut x_accum = ma * (in_x - 1 - (total_w >> 1)) + mb * (in_y - (total_h >> 1)) + (w << 7);
+                let mut y_accum = mc * (in_x - 1 - (total_w >> 1)) + md * (in_y - (total_h >> 1)) + (h << 7);
+                // Clip off early pixels (mGBA verbatim).
+                if ma != 0 {
+                    if (x_accum >> 8) < 0 {
+                        let diff = -x_accum - 1;
+                        let dx = diff / ma;
+                        x_accum += ma * dx;
+                        y_accum += mc * dx;
+                        out_x += dx;
+                        in_x += dx;
+                    } else if (x_accum >> 8) >= w {
+                        let diff = (w << 8) - x_accum;
+                        let dx = diff / ma;
+                        x_accum += ma * dx;
+                        y_accum += mc * dx;
+                        out_x += dx;
+                        in_x += dx;
+                    }
+                }
+                if mc != 0 {
+                    if (y_accum >> 8) < 0 {
+                        let diff = -y_accum - 1;
+                        let dy = diff / mc;
+                        x_accum += ma * dy;
+                        y_accum += mc * dy;
+                        out_x += dy;
+                        in_x += dy;
+                    } else if (y_accum >> 8) >= h {
+                        let diff = (h << 8) - y_accum;
+                        let dy = diff / mc;
+                        x_accum += ma * dy;
+                        y_accum += mc * dy;
+                        out_x += dy;
+                        in_x += dy;
+                    }
+                }
+                if out_x < 0 || out_x >= condition {
+                    continue;
+                }
+                // Tile addressing (mGBA SPRITE_*BASE macros): 1D/2D
+                // mapping via charBase/maskLo/maskHi, stride 0x80 for
+                // 2D, (width >> !c256) for 1D.
+                let align = if c256 && !mapping_1d { 1 } else { 0 };
+                let char_base = (tile & !align) * 0x20;
+                let stride = if mapping_1d { (w >> !c256 as usize) as u32 } else { 0x80 };
+                let mask_lo: u32 = if mapping_1d { 0x7FFE } else { 0x3FE };
+                let mask_hi: u32 = if mapping_1d { 0 } else { char_base & 0x7C00 };
+                while out_x < condition {
+                    x_accum += ma;
+                    y_accum += mc;
+                    let local_x = x_accum >> 8;
+                    let local_y = y_accum >> 8;
+                    if local_x < 0 || local_x >= w || local_y < 0 || local_y >= h {
+                        break;
+                    }
+                    if wm[out_x as usize].obj {
+                        let y_base = if c256 {
+                            ((local_y as u32) & !7) * stride + ((local_y as u32) & 7) * 8 + mask_hi
+                        } else {
+                            ((local_y as u32) & !7) * stride + ((local_y as u32) & 7) * 4 + mask_hi
+                        };
+                        let x_base = if c256 {
+                            ((local_x as u32) & !7) * 8 + ((local_x as u32) & 6)
+                        } else {
+                            ((local_x as u32) & !7) * 4 + (((local_x as u32) >> 1) & 2)
+                        };
+                        let addr = (y_base + (x_base + char_base) & mask_lo) & 0x7FFE;
+                        let idx = if c256 {
+                            vram8(bus, tile_base + addr + ((local_x as u32) & 1)) as i32
+                        } else {
+                            let td = vram16(bus, tile_base + addr);
+                            ((td >> (((local_x as u32) & 3) << 2)) & 0xF) as i32
+                        };
+                        if idx != 0 {
+                            let mut col = pal16(bus, pbase + idx as u32 * 2);
+                            if obj_fade && wm[out_x as usize].effect {
+                                col = apply_fade(col, fmode, evy);
+                            }
+                            let o = &mut opx[out_x as usize];
+                            if prio <= bg_px[out_x as usize].prio as i32
+                                && (!o.drawn || prio < o.prio as i32)
+                            {
+                                o.drawn = true;
+                                o.prio = prio as u8;
+                                o.col = col;
+                                o.t1 = obj_t1_flag || ((a0 >> 10) & 3) == 1;
+                            }
+                        }
+                    }
+                    out_x += 1;
+                }
+                continue;
+            }
+
             let py = line - y;
             let step_h = if c256 { 2 } else { 1 };
             let wt = (w / 8) as u32;
