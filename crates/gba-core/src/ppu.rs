@@ -928,14 +928,22 @@ fn render_objs(
                 continue; // shape 3 = prohibited
             }
             let x = ((a1 & 0x1FF) as i32) << 23 >> 23; // 9-bit signed
-            // Y wraps at 256: a sprite at y=250 with height 8 is drawn
-            // on lines 250..255 and 0..1 (mGBA CleanOAM).
+            // The y/h gate applies only to the non-transformed path:
+            // affine sprites are positioned by their matrix accumulators
+            // (mGBA has no such gate for transformed sprites), and a
+            // double-size or scaled sprite legitimately extends past
+            // y+h. The affine branch re-derives in_y from the raw Y.
+            let transformed = a0 & 0x0100 != 0;
             let mut y = (a0 & 0xFF) as i32;
-            if y + h > 256 {
-                y -= 256;
-            }
-            if line < y || line >= y + h {
-                continue;
+            if !transformed {
+                // Y wraps at 256: a sprite at y=250 with height 8 is drawn
+                // on lines 250..255 and 0..1 (mGBA CleanOAM).
+                if y + h > 256 {
+                    y -= 256;
+                }
+                if line < y || line >= y + h {
+                    continue;
+                }
             }
             let tile = (a2 & 0x3FF) as u32;
             let prio = ((a2 >> 10) & 3) as i32;
@@ -943,7 +951,7 @@ fn render_objs(
             let c256 = (a0 >> 13) & 1 != 0;
             let pbase = 0x200u32 + (if c256 { 0 } else { pal * 32 }); // palette RAM
 
-            if a0 & 0x0100 != 0 {
+            if transformed {
                 // Rotation/scaling (GBATEK "Objects"): the sprite is
                 // drawn with the affine matrix of its attr1 bits 9-13
                 // (OAM matrix table at OAM + 0x400), doubled in size
@@ -1032,7 +1040,7 @@ fn render_objs(
                         } else {
                             ((local_x as u32) & !7) * 4 + (((local_x as u32) >> 1) & 2)
                         };
-                        let addr = (y_base + (x_base + char_base) & mask_lo) & 0x7FFE;
+                        let addr = (y_base + ((x_base + char_base) & mask_lo)) & 0x7FFE;
                         let idx = if c256 {
                             vram8(bus, tile_base + addr + ((local_x as u32) & 1)) as i32
                         } else {
@@ -1061,7 +1069,6 @@ fn render_objs(
             }
 
             let py = line - y;
-            let step_h = if c256 { 2 } else { 1 };
             let wt = (w / 8) as u32;
 
             for pxl in 0..w {
@@ -1085,21 +1092,6 @@ fn render_objs(
                 let ht_i = (h / 8) as i32;
                 let tx = if hflip { wt_i - 1 - (pxl / 8) } else { pxl / 8 };
                 let ty = if vflip { ht_i - 1 - (py / 8) } else { py / 8 };
-                let mut tn: u32;
-                if !mapping_1d {
-                    tn = tile + tx as u32 * step_h + ty as u32 * 32;
-                } else {
-                    tn = tile + ty as u32 * wt * step_h + tx as u32 * step_h;
-                }
-                if c256 && !mapping_1d {
-                    tn &= !1; // 2D mapping: low bit ignored
-                }
-                tn &= 0x3FF;
-                // 256-color tiles are 64 bytes (8 rows x 8 bytes); 4bpp
-                // tiles are 32 bytes -- same stride rule as render_text_bg.
-                // Pre-fix every c256 sprite read tn*32, i.e. the second
-                // tile of a sprite came from the first tile's data.
-                let ta = tile_base + ((tn * (if c256 { 64 } else { 32 })) % tile_area);
                 let mut lx = pxl % 8;
                 let mut ly = py % 8;
                 if hflip {
@@ -1109,8 +1101,31 @@ fn render_objs(
                     ly = 7 - ly; // bit 13: vertical flip
                 }
                 let idx = if c256 {
-                    vram8(bus, ta + ly as u32 * 8 + lx as u32) as i32
+                    // 256-color addressing (mGBA SPRITE_*_256 macros):
+                    // the tile number counts 32-byte units, and the
+                    // byte address is built from charBase/maskLo/
+                    // maskHi/stride. The previous `tn*64` (with the
+                    // tile number already doubled by step_h=2) read
+                    // every tile 2x too far, so 256-color sprites
+                    // showed neighbouring tiles as flat garbled
+                    // blocks (Crash level-select crystals).
+                    let char_base = (tile & !(if mapping_1d { 0 } else { 1 })) * 0x20;
+                    let stride = if mapping_1d { w as u32 } else { 0x80 };
+                    let mask_lo: u32 = if mapping_1d { 0x7FFE } else { 0x3FE };
+                    let mask_hi: u32 = if mapping_1d { 0 } else { char_base & 0x7C00 };
+                    let local_x = tx as u32 * 8 + lx as u32;
+                    let local_y = ty as u32 * 8 + ly as u32;
+                    let y_base = (local_y & !7) * stride + (local_y & 7) * 8 + mask_hi;
+                    let x_base = (local_x & !7) * 8 + (local_x & 6);
+                    let addr = (y_base + ((x_base + char_base) & mask_lo)) & 0x7FFE;
+                    vram8(bus, tile_base + addr + (local_x & 1)) as i32
                 } else {
+                    let tn = if !mapping_1d {
+                        tile + tx as u32 + ty as u32 * 32
+                    } else {
+                        tile + ty as u32 * wt + tx as u32
+                    };
+                    let ta = tile_base + (((tn & 0x3FF) * 32) % tile_area);
                     let b = vram8(bus, ta + ly as u32 * 4 + (lx / 2) as u32);
                     if lx & 1 != 0 {
                         (b >> 4) as i32

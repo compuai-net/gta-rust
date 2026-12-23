@@ -64,7 +64,7 @@ fn px(ppu: &Ppu, line: i32, x: i32) -> u32 {
 }
 
 #[test]
-fn c256_tiles_use_64_byte_stride() {
+fn c256_tiles_use_32_byte_unit_stride() {
     run_big_stack(|| {
         let mut b = Bus::new();
         // Mode 0 + OBJ master enable + 1D tile mapping.
@@ -72,15 +72,16 @@ fn c256_tiles_use_64_byte_stride() {
         // 256-color OBJ palette: idx 1 -> red, idx 2 -> green.
         b.write16(PAL + 0x200 + 2, RED, 0);
         b.write16(PAL + 0x200 + 4, GREEN, 0);
-        // Tile 0 (64 B at VRAM 0x10000) = all idx 1 (red),
-        // tile 2 (64 B at VRAM 0x10080) = all idx 2 (green).
-        // With the pre-fix tn*32 stride, tile 2 was read at +0x40, i.e.
-        // the second half of tile 0, so the right half stayed red.
+        // 256-color tile numbers count 32-byte units (mGBA
+        // SPRITE_*_256): tile 0 at VRAM 0x10000 = all idx 1 (red),
+        // tile 1 at VRAM 0x10020 = all idx 2 (green). The pre-fix
+        // renderer used tn*64 with the tile number already doubled,
+        // reading the right half from +0x80 instead of +0x20.
         for byte in 0..64 {
             b.write8(VRAM + 0x10000 + byte, 1, 0);
-            b.write8(VRAM + 0x10080 + byte, 2, 0);
+            b.write8(VRAM + 0x10020 + byte, 2, 0);
         }
-        // 16x8 sprite, 256-color (attr0 bit 13), tile 0 -> tiles 0 (left) + 2 (right).
+        // 16x8 sprite, 256-color (attr0 bit 13), tile 0 -> tiles 0 (left) + 1 (right).
         let a0 = 0u16 | (1 << 14) | (1 << 13);
         let a1 = 10u16 | (1 << 14);
         let a2 = 0u16;
@@ -90,7 +91,7 @@ fn c256_tiles_use_64_byte_stride() {
         let mut ppu = Ppu::new();
         ppu.render_line_now(&b, 0);
         assert_eq!(px(&ppu, 0, 10), RED as u32, "left half = tile 0");
-        assert_eq!(px(&ppu, 0, 18), GREEN as u32, "right half = tile 2 (64-byte stride)");
+        assert_eq!(px(&ppu, 0, 18), GREEN as u32, "right half = tile 1 (32-byte unit stride)");
         assert_eq!(px(&ppu, 0, 25), GREEN as u32, "right half, last px");
     });
 }
