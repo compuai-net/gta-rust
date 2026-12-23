@@ -23,7 +23,7 @@
 //! | 0x08000000..0x0A000000   | cartridge ROM (mirrored by size)|
 //! | 0x0DFFFF00..0x0DFFFFFF   | EEPROM DMA3 window (Step 11)    |
 //! | 0x0E000000..0x0E010000   | cart SRAM/Flash window (Step 11)|
-//! | anything else            | open bus -> 0 (OPEN_BUS = 0)    |
+//! | anything else            | open bus -> last fetched opcode (GBATEK) |
 //!
 //! # Device routing (Phase 4: timers + DMA + PPU hooks LIVE)
 //!
@@ -270,6 +270,13 @@ pub struct Bus {
     bios_prefetch: u32,
     last_fetch: u32,
 
+    /// Open-bus value (GBATEK "Reading from Unused Memory"): the most
+    /// recent instruction word fetched by the CPU. Unmapped reads
+    /// return this (rotated by address alignment), not 0. Thumb
+    /// fetches are duplicated into both halves (LSW = MSW).
+    /// Non-serialized runtime state, rebuilt by the first fetch
+    /// after a savestate load.
+    open_bus_word: u32,
     /// Diagnostic scratch for 0x0D000000..0x0D00FFFF (gated, default off).
     /// zeldadiag probe: tests whether the Minish-Cap boot loop (polls bit0 of
     /// [0x0D000000]) is satisfiable if that region were RAM-like.
@@ -313,6 +320,7 @@ impl Bus {
             bios_prefetch: 0,
             last_fetch: 0,
             diag0d: Vec::new(),
+            open_bus_word: 0,
             diag0d_on: false,
             texwatch: None,
         }
@@ -1259,6 +1267,14 @@ impl Bus {
         self.rom[((a - 0x0800_0000) % sz as u32) as usize]
     }
 
+    /// GBATEK "Reading from Unused Memory": accessing unused memory
+    /// returns the recently pre-fetched opcode, rotated by the address
+    /// alignment. (Approximation: the last fetched instruction, not
+    /// the next one -- see `open_bus_word`.)
+    fn open_bus(&self, a: u32) -> u32 {
+        self.open_bus_word.rotate_right((a & 3) * 8)
+    }
+
     pub fn read32(&mut self, a: u32, pc: u32, trace: bool) -> u32 {
         if !trace && pc == a {
             self.note_fetch(a);
@@ -1302,10 +1318,15 @@ impl Bus {
             let hi = self.cart.eeprom_dma_read();
             u32::from(lo) | (u32::from(hi) << 16)
         } else {
-            0 // open-bus regions: 0 (OPEN_BUS = 0 in the C++ reference)
+            self.open_bus(a) // unmapped: last fetched opcode (GBATEK)
         };
         if trace {
             self.trace_emit(a, v, 4, pc, false);
+        }
+        if !trace && pc == a {
+            // Fetch: the opcode just driven onto the data bus
+            // becomes the open-bus value (see `open_bus_word`).
+            self.open_bus_word = v;
         }
         v
     }
@@ -1350,10 +1371,15 @@ impl Bus {
         } else if is_cart_eep(a) {
             self.cart.eeprom_dma_read()
         } else {
-            0
+            (self.open_bus(a) & 0xFFFF) as u16
         };
         if trace {
             self.trace_emit(a, u32::from(v), 2, pc, false);
+        }
+        if !trace && pc == a {
+            // Thumb fetch: duplicate the 16-bit opcode into both
+            // halves (GBATEK: LSW = MSW for THUMB).
+            self.open_bus_word = (v as u32) | ((v as u32) << 16);
         }
         v
     }
@@ -1396,7 +1422,7 @@ impl Bus {
         } else if is_cart_eep(a) {
             self.cart.eeprom_dma_read() as u8 // idle poll: bit0 = 1 (GBATEK)
         } else {
-            0
+            (self.open_bus(a) & 0xFF) as u8
         };
         if trace {
             self.trace_emit(a, u32::from(v), 1, pc, false);
