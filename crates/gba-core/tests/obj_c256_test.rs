@@ -1,12 +1,15 @@
 //! 256-color OBJ addressing (mGBA SPRITE_*_256 macros).
 //!
-//! The tile number counts 32-byte units; the byte address is built from
-//! charBase/maskLo/maskHi/stride. The pre-fix renderer used
-//! `tn * 64` with the tile number already doubled (step_h=2), reading
-//! every tile 2x too far -- 256-color sprites (Crash level-select
-//! crystals) showed neighbouring tiles as flat garbled blocks. The old
-//! `c256_tiles_use_64_byte_stride` test enshrined that bug by laying
-//! out "tile 2" at +0x80; the layout below uses the real +0x40.
+//! A 256-color 8x8 tile is 64 bytes (8 rows x 8 bytes) and the tile
+//! number counts 32-byte units, so tile `n` starts at byte `n * 0x20`:
+//! the left half of a 16x8 sprite at tile 0 uses tile 0 (bytes
+//! 0..64), the right half uses tile 1 (bytes 64..128, i.e. +0x40).
+//! The renderer builds the address from charBase/maskLo/maskHi/stride
+//! (mGBA SPRITE_YBASE_256 / SPRITE_XBASE_256). The tests below lay the
+//! tiles out at their true 64-byte offsets and check *every* row, so
+//! a half-tile offset or a wrong stride fails instead of passing on
+//! row 0 only (an earlier version laid "tile 1" at +0x20, into the
+//! second half of tile 0, and only checked row 0 -- falsely green).
 //!
 //! Also covers the affine y/h gate: a transformed sprite is positioned
 //! by its matrix accumulators, so it must render past `y + h` (the
@@ -47,28 +50,31 @@ fn set_sprite(b: &mut Bus, a0: u16, a1: u16, a2: u16) {
 }
 
 #[test]
-fn c256_1d_tile_stride_is_32_byte_units() {
+fn c256_1d_tiles_are_64_bytes() {
     run_big_stack(|| {
         let mut b = Bus::new();
         // Mode 0 + OBJ enable + 1D mapping (DISPCNT bit 6).
         b.write16(DISPCNT, 0x1040, 0);
         b.write16(PAL + 0x200 + 2, RED, 0); // idx 1
         b.write16(PAL + 0x200 + 4, GREEN, 0); // idx 2
-        // Real layout: tile 0 at +0x00, tile 1 at +0x20, tile 2 at +0x40
-        // (32-byte units). A 16x8 256-color sprite at tile 0 uses tiles
-        // 0 (left) and 1 (right).
+        // Real layout: tile 0 at +0x00 (64 bytes), tile 1 at +0x40
+        // (64 bytes). A 16x8 256-color sprite at tile 0 uses tile 0
+        // (left) and tile 1 (right); stride 16 steps one tile per
+        // 8-pixel column.
         for byte in 0..64 {
             b.write8(VRAM + 0x10000 + byte, 1, 0); // tile 0: red
-            b.write8(VRAM + 0x10020 + byte, 2, 0); // tile 1: green
+            b.write8(VRAM + 0x10040 + byte, 2, 0); // tile 1: green
         }
         // 16x8 (shape 0, size 1), 256-color (bit 13), tile 0.
         set_sprite(&mut b, 1 << 14 | 1 << 13, 10 | 1 << 14, 0);
         let mut ppu = Ppu::new();
-        ppu.render_line_now(&b, 0);
-        assert_eq!(px(&ppu, 0, 10), RED as u32, "left half = tile 0");
-        assert_eq!(px(&ppu, 0, 17), RED as u32, "left half, last px");
-        assert_eq!(px(&ppu, 0, 18), GREEN as u32, "right half = tile 1");
-        assert_eq!(px(&ppu, 0, 25), GREEN as u32, "right half, last px");
+        for line in 0..8 {
+            ppu.render_line_now(&b, line);
+            assert_eq!(px(&ppu, line, 10), RED as u32, "left half = tile 0, row {line}");
+            assert_eq!(px(&ppu, line, 17), RED as u32, "left half, last px, row {line}");
+            assert_eq!(px(&ppu, line, 18), GREEN as u32, "right half = tile 1, row {line}");
+            assert_eq!(px(&ppu, line, 25), GREEN as u32, "right half, last px, row {line}");
+        }
     });
 }
 
@@ -79,19 +85,23 @@ fn c256_1d_second_row_uses_stride_w() {
         b.write16(DISPCNT, 0x1040, 0);
         b.write16(PAL + 0x200 + 2, RED, 0);
         b.write16(PAL + 0x200 + 4, GREEN, 0);
-        // 8x16 sprite at tile 0: top row tile 0 (red), bottom row
-        // tile 1 (green) -- 1D stride is w = 8 bytes.
+        // 8x16 sprite at tile 0: top row tile 0 (red, +0x00),
+        // bottom row tile 1 (green, +0x40) -- 1D stride is w = 8.
         for byte in 0..64 {
             b.write8(VRAM + 0x10000 + byte, 1, 0);
-            b.write8(VRAM + 0x10020 + byte, 2, 0);
+            b.write8(VRAM + 0x10040 + byte, 2, 0);
         }
         // shape 2 (vertical), size 0: 8x16, 256-color.
         set_sprite(&mut b, 2 << 14 | 1 << 13, 10, 0);
         let mut ppu = Ppu::new();
-        ppu.render_line_now(&b, 0);
-        assert_eq!(px(&ppu, 0, 10), RED as u32, "top = tile 0");
-        ppu.render_line_now(&b, 8);
-        assert_eq!(px(&ppu, 8, 10), GREEN as u32, "bottom = tile 1");
+        for line in 0..8 {
+            ppu.render_line_now(&b, line);
+            assert_eq!(px(&ppu, line, 10), RED as u32, "top = tile 0, row {line}");
+        }
+        for line in 8..16 {
+            ppu.render_line_now(&b, line);
+            assert_eq!(px(&ppu, line, 10), GREEN as u32, "bottom = tile 1, row {line}");
+        }
     });
 }
 
@@ -103,17 +113,47 @@ fn c256_2d_tile_stride_is_32_byte_rows() {
         b.write16(DISPCNT, 0x1000, 0);
         b.write16(PAL + 0x200 + 2, RED, 0);
         b.write16(PAL + 0x200 + 4, GREEN, 0);
-        // 16x8 sprite, tile 0: left tile at +0x00 (red), right tile
-        // at +0x20 (green) -- 2D layout steps 32 rows of tiles.
+        // 16x8 sprite, tile 0: left tile at +0x00 (red, 64 bytes),
+        // right tile at +0x40 (green, 64 bytes) -- 2D layout steps
+        // 32 rows of 32-byte units (0x400 bytes), and a 16x8 sprite
+        // only uses row 0, so the right tile is tile 1 = +0x40.
         for byte in 0..64 {
             b.write8(VRAM + 0x10000 + byte, 1, 0);
-            b.write8(VRAM + 0x10020 + byte, 2, 0);
+            b.write8(VRAM + 0x10040 + byte, 2, 0);
         }
         set_sprite(&mut b, 1 << 14 | 1 << 13, 10 | 1 << 14, 0);
         let mut ppu = Ppu::new();
-        ppu.render_line_now(&b, 0);
-        assert_eq!(px(&ppu, 0, 10), RED as u32, "2D left = tile 0");
-        assert_eq!(px(&ppu, 0, 18), GREEN as u32, "2D right = tile 1");
+        for line in 0..8 {
+            ppu.render_line_now(&b, line);
+            assert_eq!(px(&ppu, line, 10), RED as u32, "2D left = tile 0, row {line}");
+            assert_eq!(px(&ppu, line, 18), GREEN as u32, "2D right = tile 1, row {line}");
+        }
+    });
+}
+
+#[test]
+fn c256_1d_odd_tile_start_advances_by_one_tile() {
+    run_big_stack(|| {
+        let mut b = Bus::new();
+        b.write16(DISPCNT, 0x1040, 0);
+        b.write16(PAL + 0x200 + 2, RED, 0); // idx 1
+        b.write16(PAL + 0x200 + 4, GREEN, 0); // idx 2
+        // Tile 3 at +0x60 (64 bytes), tile 4 at +0xA0 (64 bytes).
+        // A 16x8 sprite starting at tile 3 uses tile 3 (left) and
+        // tile 4 (right). A char_base of tile*0x40 (doubled) would
+        // read tile 3 at +0xC0 and tile 4 at +0x100 -- wrong.
+        for byte in 0..64 {
+            b.write8(VRAM + 0x10000 + 0x60 + byte, 1, 0); // tile 3: red
+            b.write8(VRAM + 0x10000 + 0xA0 + byte, 2, 0); // tile 4: green
+        }
+        // 16x8, 256-color, tile 3.
+        set_sprite(&mut b, 1 << 14 | 1 << 13, 10 | 1 << 14, 3);
+        let mut ppu = Ppu::new();
+        for line in 0..8 {
+            ppu.render_line_now(&b, line);
+            assert_eq!(px(&ppu, line, 10), RED as u32, "left = tile 3, row {line}");
+            assert_eq!(px(&ppu, line, 18), GREEN as u32, "right = tile 4, row {line}");
+        }
     });
 }
 
