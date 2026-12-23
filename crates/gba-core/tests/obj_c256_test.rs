@@ -168,8 +168,8 @@ fn affine_double_size_renders_past_y_plus_h() {
         }
         b.write16(PAL + 0x200 + 2, RED, 0);
         // Matrix 0: identity.
-        b.write16(OAM + 0x400 + 0, 256, 0); // pa
-        b.write16(OAM + 0x400 + 6, 256, 0); // pd
+        b.write16(OAM + 6, 256, 0); // pa
+        b.write16(OAM + 30, 256, 0); // pd
         // Transformed (bit 8) + double size (bit 9), identity matrix.
         // mGBA centers affine sprites on the BASE sprite's center, so
         // the doubled sprite renders on lines 4..11 at x=14.., not

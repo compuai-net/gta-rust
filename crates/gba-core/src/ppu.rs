@@ -928,22 +928,23 @@ fn render_objs(
                 continue; // shape 3 = prohibited
             }
             let x = ((a1 & 0x1FF) as i32) << 23 >> 23; // 9-bit signed
-            // The y/h gate applies only to the non-transformed path:
-            // affine sprites are positioned by their matrix accumulators
-            // (mGBA has no such gate for transformed sprites), and a
-            // double-size or scaled sprite legitimately extends past
-            // y+h. The affine branch re-derives in_y from the raw Y.
+            // Y gate (mGBA GBAVideoRendererCleanOAM +
+            // GBAVideoSoftwareRendererPreprocessSpriteLayer): the height
+            // is DOUBLED for transformed sprites, y wraps at 256, and
+            // the gate `line < y || line >= y + height` applies to ALL
+            // sprites. The affine branch re-derives in_y from the raw Y.
             let transformed = a0 & 0x0100 != 0;
+            let total_h = if transformed {
+                h << ((a0 >> 9) & 1)
+            } else {
+                h
+            };
             let mut y = (a0 & 0xFF) as i32;
-            if !transformed {
-                // Y wraps at 256: a sprite at y=250 with height 8 is drawn
-                // on lines 250..255 and 0..1 (mGBA CleanOAM).
-                if y + h > 256 {
-                    y -= 256;
-                }
-                if line < y || line >= y + h {
-                    continue;
-                }
+            if y + total_h > 256 {
+                y -= 256;
+            }
+            if line < y || line >= y + total_h {
+                continue;
             }
             let tile = (a2 & 0x3FF) as u32;
             let prio = ((a2 >> 10) & 3) as i32;
@@ -953,19 +954,27 @@ fn render_objs(
 
             if transformed {
                 // Rotation/scaling (GBATEK "Objects"): the sprite is
-                // drawn with the affine matrix of its attr1 bits 9-13
-                // (OAM matrix table at OAM + 0x400), doubled in size
+                // drawn with the affine matrix of its attr1 bits 9-13,
+                // doubled in size
                 // when attr0 bit 9 is set. Ported 1:1 from mGBA
                 // `GBAVideoSoftwareRendererPreprocessSprite`
                 // (transformed branch).
                 let total_w = w << ((a0 >> 9) & 1);
                 let total_h = h << ((a0 >> 9) & 1);
                 let mat_idx = ((a1 >> 9) & 0x1F) as usize;
-                let mo = &oam[0x400 + mat_idx * 8..0x400 + mat_idx * 8 + 8];
-                let ma = i16::from_le_bytes([mo[0], mo[1]]) as i32;
-                let mb = i16::from_le_bytes([mo[2], mo[3]]) as i32;
-                let mc = i16::from_le_bytes([mo[4], mo[5]]) as i32;
-                let md = i16::from_le_bytes([mo[6], mo[7]]) as i32;
+                // OAM is a SINGLE 1 KiB array (mGBA `GBAOAM` union:
+                // `obj[128]` overlays `mat[32]`). Matrix k is interleaved
+                // in entries k*4..k*4+3: pa at k*32+6, pb at +14,
+                // pc at +22, pd at +30. Reading OAM+0x400 instead always
+                // returned zero (that half does not exist), which made
+                // every transformed sprite sample one centre texel on
+                // every line -- the vertical colour bars in the
+                // Vicarious-Visions intro.
+                let mb0 = mat_idx * 32;
+                let ma = i16::from_le_bytes([oam[mb0 + 6], oam[mb0 + 7]]) as i32;
+                let mb = i16::from_le_bytes([oam[mb0 + 14], oam[mb0 + 15]]) as i32;
+                let mc = i16::from_le_bytes([oam[mb0 + 22], oam[mb0 + 23]]) as i32;
+                let md = i16::from_le_bytes([oam[mb0 + 30], oam[mb0 + 31]]) as i32;
                 let mut in_y = line - (a0 & 0xFF) as i32;
                 if in_y < 0 {
                     in_y += 256;

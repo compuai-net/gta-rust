@@ -100,10 +100,10 @@ fn affine_sprite_identity_matrix() {
         b.write16(DISPCNT, 0x1040, 0);
         solid_red_tile(&mut b);
         // OAM matrix 0: identity (pa=256, pb=0, pc=0, pd=256).
-        b.write16(OAM + 0x400 + 0, 256, 0); // pa
-        b.write16(OAM + 0x400 + 2, 0, 0); // pb
-        b.write16(OAM + 0x400 + 4, 0, 0); // pc
-        b.write16(OAM + 0x400 + 6, 256, 0); // pd
+        b.write16(OAM + 6, 256, 0); // pa
+        b.write16(OAM + 14, 0, 0); // pb
+        b.write16(OAM + 22, 0, 0); // pc
+        b.write16(OAM + 30, 256, 0); // pd
         // Transformed sprite (attr0 bit 8), matrix index 0 (attr1
         // bits 9-13), at x=10, y=0, tile 0, 8x8.
         set_sprite(&mut b, 0x0100, 10, 0);
@@ -123,8 +123,8 @@ fn affine_sprite_negative_x() {
         let mut b = Bus::new();
         b.write16(DISPCNT, 0x1040, 0);
         solid_red_tile(&mut b);
-        b.write16(OAM + 0x400 + 0, 256, 0);
-        b.write16(OAM + 0x400 + 6, 256, 0);
+        b.write16(OAM + 6, 256, 0);
+        b.write16(OAM + 30, 256, 0);
         // Transformed, identity, at x=-4 (508), y=0.
         set_sprite(&mut b, 0x0100, 508, 0);
         let mut ppu = Ppu::new();
@@ -153,10 +153,10 @@ fn affine_sprite_flip_matrix() {
         b.write16(PAL + 0x200 + 4, GREEN, 0);
         // Matrix 0: horizontal mirror (pa=-256, pd=256). Write pb/pc
         // explicitly too, so the matrix is fully defined.
-        b.write16(OAM + 0x400 + 0, (-256i16) as u16, 0);
-        b.write16(OAM + 0x400 + 2, 0, 0);
-        b.write16(OAM + 0x400 + 4, 0, 0);
-        b.write16(OAM + 0x400 + 6, 256, 0);
+        b.write16(OAM + 6, (-256i16) as u16, 0);
+        b.write16(OAM + 14, 0, 0);
+        b.write16(OAM + 22, 0, 0);
+        b.write16(OAM + 30, 256, 0);
         // Transformed sprite at x=10, y=0, tile 0.
         set_sprite(&mut b, 0x0100, 10, 0);
         let mut ppu = Ppu::new();
@@ -167,5 +167,60 @@ fn affine_sprite_flip_matrix() {
         // pa=-256, so the visible range is x=11..17 (clip-off).
         assert_eq!(px(&ppu, 0, 11), RED as u32, "mirrored: left = tile right half");
         assert_eq!(px(&ppu, 0, 17), GREEN as u32, "mirrored: right = tile left half");
+    });
+}
+
+/// Matrix 1 (not just matrix 0) must be read interleaved at base
+/// 1*32: pa/+6, pb/+14, pc/+22, pd/+30. Before the fix the renderer
+/// read OAM+0x400+mat_idx*8, i.e. unmapped/zero memory.
+#[test]
+fn affine_matrix_index_1_interleaved() {
+    run_big_stack(|| {
+        let mut b = Bus::new();
+        b.write16(DISPCNT, 0x1040, 0);
+        solid_red_tile(&mut b);
+        // Identity in matrix 1 (base byte 32).
+        b.write16(OAM + 32 + 6, 256, 0); // pa
+        b.write16(OAM + 32 + 14, 0, 0); // pb
+        b.write16(OAM + 32 + 22, 0, 0); // pc
+        b.write16(OAM + 32 + 30, 256, 0); // pd
+        // Transformed sprite, matrix index 1 (attr1 bits 9-13), x=10, y=0.
+        set_sprite(&mut b, 0x0100, 10 | (1 << 9), 0);
+        let mut ppu = Ppu::new();
+        ppu.render_line_now(&b, 0);
+        assert_eq!(px(&ppu, 0, 10), RED as u32, "matrix 1 identity: left px");
+        assert_eq!(px(&ppu, 0, 17), RED as u32, "matrix 1 identity: right px");
+        assert_ne!(px(&ppu, 0, 18), RED as u32, "matrix 1 identity: past sprite");
+    });
+}
+
+/// The Y gate applies to transformed sprites too (mGBA CleanOAM /
+/// PreprocessSpriteLayer): a sprite at y=20 must not draw on lines
+/// 0..19 or 28+. Before the fix the gate was skipped for transformed
+/// sprites, painting the sprite on every line.
+#[test]
+fn affine_y_gate_applies_to_transformed() {
+    run_big_stack(|| {
+        let mut b = Bus::new();
+        b.write16(DISPCNT, 0x1040, 0);
+        solid_red_tile(&mut b);
+        // Identity in matrix 0 (interleaved).
+        b.write16(OAM + 6, 256, 0); // pa
+        b.write16(OAM + 14, 0, 0); // pb
+        b.write16(OAM + 22, 0, 0); // pc
+        b.write16(OAM + 30, 256, 0); // pd
+        // Transformed, identity, x=10, y=20, 8x8.
+        set_sprite(&mut b, 0x0100 | 20, 10, 0);
+        let mut ppu = Ppu::new();
+        ppu.render_line_now(&b, 0);
+        assert_ne!(px(&ppu, 0, 10), RED as u32, "transformed: line 0 above sprite");
+        ppu.render_line_now(&b, 19);
+        assert_ne!(px(&ppu, 19, 10), RED as u32, "transformed: line 19 above sprite");
+        ppu.render_line_now(&b, 20);
+        assert_eq!(px(&ppu, 20, 10), RED as u32, "transformed: first row");
+        ppu.render_line_now(&b, 27);
+        assert_eq!(px(&ppu, 27, 10), RED as u32, "transformed: last row");
+        ppu.render_line_now(&b, 28);
+        assert_ne!(px(&ppu, 28, 10), RED as u32, "transformed: line 28 past sprite");
     });
 }
