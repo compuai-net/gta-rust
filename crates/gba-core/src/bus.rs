@@ -254,6 +254,23 @@ pub struct Bus {
     /// (emibios / a user-supplied gba_bios.bin). NOT part of savestates.
     bios: [u8; 0x4000],
     bios_loaded: bool,
+    /// True when the CPU last EXECUTED from the BIOS region
+    /// (0x00000000..0x00003FFF). Only a fetch updates it; data
+    /// accesses, DMA and MMIO polling never do. Gates BIOS access:
+    /// a data access to the BIOS region while this is false returns
+    /// `bios_prefetch` instead of the BIOS image (mGBA LOAD_BIOS).
+    /// A plain bool, not `addr >> 28`: BIOS and ROM both sit in the
+    /// first 256 MB, so a region number cannot tell them apart.
+    /// Non-serialized runtime state (rebuilt by the first fetch
+    /// after a savestate load).
+    exec_in_bios: bool,
+    /// mGBA `biosPrefetch`: the second prefetch word captured when the
+    /// CPU leaves the BIOS region (mGBA: cpu->prefetch[1] on region
+    /// change). Returned for BIOS data accesses while `exec_in_bios`
+    /// is false. Zero until the CPU has run BIOS code.
+    bios_prefetch: u32,
+    last_fetch: u32,
+
     /// Diagnostic scratch for 0x0D000000..0x0D00FFFF (gated, default off).
     /// zeldadiag probe: tests whether the Minish-Cap boot loop (polls bit0 of
     /// [0x0D000000]) is satisfiable if that region were RAM-like.
@@ -293,6 +310,9 @@ impl Bus {
             keys: 0,
             bios: [0u8; 0x4000],
             bios_loaded: false,
+            exec_in_bios: false,
+            bios_prefetch: 0,
+            last_fetch: 0,
             diag0d: Vec::new(),
             diag0d_on: false,
             texwatch: None,
@@ -470,6 +490,46 @@ impl Bus {
         } else {
             bios_word(a)
         }
+    }
+
+    /// BIOS data-access gate (mGBA LOAD_BIOS / LOAD_BIOS_16 / LOAD_BIOS_8):
+    /// only code EXECUTING from the BIOS region may read the BIOS image.
+    /// From anywhere else (ROM/IWRAM/...) the caller sees `bios_prefetch`,
+    /// the word captured when the CPU last left the BIOS -- NOT the
+    /// BIOS bytes at the requested address. Unloaded BIOS (shim path)
+    /// addresses >= 0x4000, and the no-BIOS case are unchanged (the
+    /// shim is data-accessible by design; the gating only applies when a
+    /// real BIOS image is loaded).
+    fn bios_data_word(&self, a: u32) -> u32 {
+        if self.bios_loaded && a >= 0x4000 {
+            return 0; // mGBA: GBALoadBad -> 0 in this core
+        }
+        if self.bios_loaded && !self.exec_in_bios {
+            return self.bios_prefetch;
+        }
+        self.bios_read_word(a)
+    }
+
+    /// Track the region the CPU executed from (mGBA GBASetActiveRegion,
+    /// called on every fetch). Called from the fetch paths only;
+    /// `pc == fetch address` and `trace == false` are the fetch markers,
+    /// and DMA passes pc=0 so it never updates this. On LEAVING the
+    /// BIOS region, capture the prefetch word (mGBA: cpu->prefetch[1]),
+    /// approximated here by the next word after the last BIOS fetch.
+    fn note_fetch(&mut self, addr: u32) {
+        let in_bios = addr < 0x4000;
+        if in_bios != self.exec_in_bios {
+            // Leaving the BIOS region: capture the prefetch word (the
+            // word after the last BIOS fetch), as mGBA does on region
+            // change. The address check is on the LAST fetch (addr
+            // here is already outside the BIOS).
+            if self.exec_in_bios && self.last_fetch < 0x4000 {
+                self.bios_prefetch =
+                    self.bios_read_word(self.last_fetch.wrapping_add(4));
+            }
+            self.exec_in_bios = in_bios;
+        }
+        self.last_fetch = addr;
     }
 
     pub fn rom(&self) -> &[u8] {
@@ -1201,6 +1261,9 @@ impl Bus {
     }
 
     pub fn read32(&mut self, a: u32, pc: u32, trace: bool) -> u32 {
+        if !trace && pc == a {
+            self.note_fetch(a);
+        }
         // C++ runs `dma_.drain(a)` first; pending DMA whose destination
         // covers this address runs before the access (Step 06).
         self.dma_drain(a);
@@ -1212,7 +1275,7 @@ impl Bus {
             return v;
         }
         let v = if is_bios(a) {
-            self.bios_read_word(a)
+            self.bios_data_word(a)
         } else if is_ewram(a) {
             le_word(&self.ewram, (a & 0x3FFFF) as usize)
         } else if is_iwram(a) {
@@ -1249,6 +1312,9 @@ impl Bus {
     }
 
     pub fn read16(&mut self, a: u32, pc: u32, trace: bool) -> u16 {
+        if !trace && pc == a {
+            self.note_fetch(a);
+        }
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         if let Some(i) = self.diag0d_idx(a) {
             let v = le_word(&self.diag0d, i) as u16;
@@ -1258,7 +1324,7 @@ impl Bus {
             return v;
         }
         let v: u16 = if is_bios(a) {
-            let w = self.bios_read_word(a);
+            let w = self.bios_data_word(a);
             if a & 2 != 0 {
                 (w >> 16) as u16
             } else {
@@ -1294,6 +1360,9 @@ impl Bus {
     }
 
     pub fn read8(&mut self, a: u32, pc: u32, trace: bool) -> u8 {
+        if !trace && pc == a {
+            self.note_fetch(a);
+        }
         self.dma_drain(a); // C++: dma_.drain(a) first (Step 06)
         if let Some(i) = self.diag0d_idx(a) {
             let v = self.diag0d[i];
@@ -1303,7 +1372,7 @@ impl Bus {
             return v;
         }
         let v: u8 = if is_bios(a) {
-            (self.bios_read_word(a) >> ((a & 3) * 8)) as u8
+            (self.bios_data_word(a) >> ((a & 3) * 8)) as u8
         } else if is_ewram(a) {
             self.ewram[(a & 0x3FFFF) as usize]
         } else if is_iwram(a) {
