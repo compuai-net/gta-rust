@@ -1188,17 +1188,27 @@ impl Bus {
     /// of ALL six bus accessors (C++ parity).
     fn dma_drain(&mut self, addr: u32) {
         for c in 0..4 {
-            let (queued, enabled, dad, transfers, unit) = {
+            let (queued, enabled, timing, dad, transfers, unit) = {
                 let d = &self.dma.ch[c];
                 (
                     d.queued,
                     d.enabled(),
+                    d.timing(),
                     d.cur_dad,
                     d.run_transfers(c),
                     d.unit_size(),
                 )
             };
-            if queued && enabled {
+            // Special-timing (sound-FIFO) channels are pumped ONLY by the
+            // FIFO half-empty condition (Machine::run_to_cycle ->
+            // dma_trigger_special). Their destination is a FIFO port, not
+            // memory, so an access to a neighbouring address must not run
+            // them: DMA2's word writes to FIFO B (0x040000A4) fall inside
+            // DMA1's drain range [FIFO A 0x040000A0, +16 bytes) and flooded
+            // FIFO A with 5x pushes (most dropped in a full FIFO, source
+            // advancing 5x too fast) -- SpongeBob's garbled sound. VBlank /
+            // HBlank / immediate-repeat channels keep the drain behaviour.
+            if queued && enabled && timing != 3 {
                 let lo = dad;
                 let hi = dad.wrapping_add(transfers.wrapping_mul(unit));
                 if addr >= lo && addr < hi {
