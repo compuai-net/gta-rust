@@ -973,10 +973,10 @@ impl Cpu {
                         mask |= 0x0000_FF00; // x: extension
                     }
                     if mask_field & 4 != 0 {
-                        mask |= 0xFF00_0000; // s: status
+                        mask |= 0x00FF_0000; // s: status (bits[23:16])
                     }
                     if mask_field & 8 != 0 {
-                        mask |= 0x00FF_0000; // f: flags
+                        mask |= 0xFF00_0000; // f: flags (bits[31:24], incl. T bit 24)
                     }
                     let src = self.r[rm as usize] & mask;
                     if (w >> 22) & 1 != 0 {
@@ -2375,6 +2375,37 @@ mod tests {
         cpu.step_thumb(&mut bus);
         assert!(cpu.thumb);
         assert_eq!(cpu.r[15], 0x0800_05ce + 8);
+    }
+
+    #[test]
+    fn msr_spsr_fc_restores_t_bit() {
+        // ARM ARM field specifiers for MSR: c = bits[7:0], x = bits[15:8],
+        // s = bits[23:16], f = bits[31:24] (flags, incl. the T bit at 24).
+        // Castlevania HoD's IRQ trampoline (IWRAM 0x03003ca0) restores the
+        // interrupted CPSR with `msr spsr_fc, r0`; dropping bit 24 resumes
+        // Thumb code in ARM state -> garbage BL -> runaway. Pre-fix the f
+        // and s masks were swapped, so the T bit never landed.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        cpu.set_mode(MODE_IRQ); // bank_idx 2
+        cpu.cpsr |= 0xC0; // I+F set, as in IRQ mode
+        cpu.spsr_bank[2] = 0x2000_001F; // clobbered by a nested IRQ (T=0)
+        cpu.r[15] = 0x0300_3CA0 + 8;
+        cpu.r[0] = 0x2100_001F; // saved CPSR: C flag + T bit + SYS mode
+        bus.write32(0x0300_3CA0, 0xE16A_F000, 0x0300_3CA0); // msr spsr_fc, r0
+        cpu.step_arm(&mut bus);
+        assert_eq!(
+            cpu.spsr_bank[2], 0x2100_001F,
+            "msr spsr_fc must restore the T bit (bit 24) from Rm"
+        );
+
+        // s field alone writes bits[23:16] only, flags untouched.
+        cpu.spsr_bank[2] = 0x2100_001F;
+        cpu.r[15] = 0x0300_3CA4 + 8;
+        cpu.r[0] = 0x00FF_0000;
+        bus.write32(0x0300_3CA4, 0xE164_F000, 0x0300_3CA4); // msr spsr_s, r0
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.spsr_bank[2], 0x21FF_001F, "msr spsr_s writes bits[23:16] only");
     }
 
     #[test]
