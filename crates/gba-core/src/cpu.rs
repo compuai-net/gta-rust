@@ -1,4 +1,4 @@
-﻿//! cpu.rs -- ARM7TDMI CPU state + ARM-mode and Thumb-mode interpreters.
+//! cpu.rs -- ARM7TDMI CPU state + ARM-mode and Thumb-mode interpreters.
 //!
 //! Rust rewrite of gba-emulator/src/core/cpu.{hpp,cpp} (Phase 3.1). Every
 //! integer operation, flag rule and cycle count mirrors the C++ reference 1:1
@@ -656,7 +656,16 @@ impl Cpu {
                     }
                     cur = cur.wrapping_add(4); // always ascending inside the block
                 }
-                if wb {
+                // LDMIA with the base register in the list: the LOADED
+                // value wins, the writeback is suppressed. The SpongeBob
+                // sound mixer relies on this: `ldm r0!, {r0, r1, r2, r3}`
+                // loads the channel-array pointer into r0 and reads
+                // channel structs from it next; a writeback here would
+                // clobber r0 with the old base+16 and the mixer would
+                // convert flag words instead of audio. (LDMDB keeps the
+                // writeback: stack epilogues `ldmdb r11!, {..., r11, lr}`
+                // rely on the advanced base.)
+                if wb && !(load && up && !pre && (list & (1 << rn_idx)) != 0) {
                     self.r[rn_idx as usize] = wback;
                 }
                 if load && pc_in {
@@ -2733,5 +2742,62 @@ mod tests {
         assert_eq!(cpu.r[0], 0x17F, "add reg-shift r10: r1 + (r2 >> 1) = 0xFF + 0x80");
     }
 
+    #[test]
+    fn arm_ldmia_writeback_base_in_list_load_wins() {
+        // LDMIA with writeback and the base register in the list: the
+        // LOADED value wins, the writeback is suppressed. The SpongeBob
+        // sound mixer header load `ldm r0!, {r0, r1, r2, r3}` (0xE8B0000F)
+        // loads the channel-array pointer into r0 and reads channel
+        // structs from it next; a writeback would clobber r0 with the
+        // old base+16 and the mixer would convert flag words instead
+        // of audio (post-intro square-wave bug).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE8B0_000F, 0); // ldm r0!, {r0, r1, r2, r3}
+        bus.write32(0x0300_7F44, 0x0300_10E0, 0); // header[0]: channel array
+        bus.write32(0x0300_7F48, 0x0300_12F8, 0); // header[1]: dst
+        bus.write32(0x0300_7F4C, 0x108, 0); // header[2]: len
+        bus.write32(0x0300_7F50, 0x3DC, 0); // header[3]: threshold
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[0] = 0x0300_7F44;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0x0300_10E0, "LDMIA base in list: loaded value wins");
+        assert_eq!(cpu.r[1], 0x0300_12F8);
+        assert_eq!(cpu.r[2], 0x108);
+        assert_eq!(cpu.r[3], 0x3DC);
+
+        // LDMIA with writeback, base NOT in the list: writeback applies.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE8B0_000E, 0); // ldm r0!, {r1, r2, r3}
+        bus.write32(0x0300_7F44, 0x1111_1111, 0);
+        bus.write32(0x0300_7F48, 0x2222_2222, 0);
+        bus.write32(0x0300_7F4C, 0x3333_3333, 0);
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[0] = 0x0300_7F44;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[0], 0x0300_7F44 + 12, "base not in list: writeback");
+        assert_eq!(cpu.r[1], 0x1111_1111);
+        assert_eq!(cpu.r[3], 0x3333_3333);
+
+        // LDMDB with writeback and the base in the list: writeback is
+        // kept (only LDMIA suppresses it). `ldmdb r11!, {r4-r11, lr}`
+        // (0xEB3BAFF0): r11 becomes the low block address, the other
+        // registers take the stacked values.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.write32(0x0800_0000, 0xE93B4FF0, 0); // ldmdb r11!, {r4-r11, lr}
+        for i in 0..9u32 {
+            bus.write32(0x0300_7F50 + 4 * i, 0xA000_0000 + i, 0);
+        }
+        cpu.r[15] = 0x0800_0000 + 8;
+        cpu.r[11] = 0x0300_7F74;
+        cpu.step_arm(&mut bus);
+        assert_eq!(cpu.r[11], 0x0300_7F50, "LDMDB: writeback kept");
+        assert_eq!(cpu.r[4], 0xA000_0000);
+        eprintln!("DEBUG r11={:#010x} r4={:#010x} r14={:#010x} mem={:#010x}", cpu.r[11], cpu.r[4], cpu.r[14], bus.read32(0x0300_7F6C, 0, false));
+        assert_eq!(cpu.r[14], 0xA000_0008);
+    }
 }
+
 
