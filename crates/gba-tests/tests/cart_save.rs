@@ -235,8 +235,8 @@ fn test_flash(ck: &mut Checks) {
     cfi_unlock(&mut bus);
     bus.write8(CART + 0x5555, 0x90, PC);
     ck.check(
-        bus.read8(CART, PC, false) == 0xBF && bus.read8(CART + 1, PC, false) == 0xD4,
-        "ID mode returns man/dev (SST-style 0xD4BF)",
+        bus.read8(CART, PC, false) == 0xC2 && bus.read8(CART + 1, PC, false) == 0x09,
+        "ID mode returns man/dev (0x09C2, Gen-3 SDK Flash driver table)",
     );
     bus.write8(CART + 0x100, 0x00, PC); // ignored in ID mode
     cfi_unlock(&mut bus);

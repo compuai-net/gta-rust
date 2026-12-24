@@ -879,8 +879,15 @@ impl CartSave {
 // GBATEK device-table constants (SST-style 64K, ID 0xD4BF).
 pub const K_SRAM_DEFAULT: u32 = 0x8000; // SRAM 32 KBytes
 pub const K_FLASH_DEFAULT: u32 = 0x10000; // 64 KBytes
-pub const K_FLASH_MAN: u8 = 0xBF;
-pub const K_FLASH_DEV: u8 = 0xD4;
+/// Virtual flash ID. Deliberately NOT a real SST 0xBF/0xD4: the
+/// Nintendo SDK flash-driver table used by Gen-3 games (FireRed
+/// ROM `0x081e2fb8`, table at `0x086fa548`) only recognises the
+/// combined IDs `0x09c2` and `0x1362` (read as `(byte@1 << 8) |
+/// byte@0`). Reporting 0xBF/0xD4 made the probe fail, boot init
+/// cleared the first task, and FireRed sat on a white screen.
+/// 0xC2 at offset 0 / 0x09 at offset 1 matches the first entry.
+pub const K_FLASH_MAN: u8 = 0xC2;
+pub const K_FLASH_DEV: u8 = 0x09;
 
 
 #[cfg(test)]
