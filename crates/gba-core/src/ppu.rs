@@ -144,6 +144,10 @@ struct ObjPx {
     /// BLDCNT bit 4 (target-1 OBJ) in mode 1, or an OBJ with mode 1
     /// (semi-transparent).
     pub t1: bool,
+    /// BLDCNT mode-1 alpha-blending target-2 (bit 12) of this OBJ
+    /// pixel: needed when the OBJ sits beneath a target-1 BG and the
+    /// composite loop must mix the BG over it.
+    pub t2: bool,
 }
 
 /// Size table (GBATEK): shape 0=square, 1=horizontal, 2=vertical.
@@ -894,6 +898,7 @@ fn render_objs(
         prio: 3,
         col: 0,
         t1: false,
+        t2: false,
     }; FB_W];
 
     // OBJ tile area (GBATEK): modes 0-2 -> 0x10000-0x17FFF (32K), modes 3-5
@@ -1062,13 +1067,17 @@ fn render_objs(
                                 col = apply_fade(col, fmode, evy);
                             }
                             let o = &mut opx[out_x as usize];
-                            if prio <= bg_px[out_x as usize].prio as i32
-                                && (!o.drawn || prio < o.prio as i32)
-                            {
+                            // OBJ-vs-OBJ only: keep the best OBJ even
+                            // when a higher-priority BG covers it -- the
+                            // composite loop may still need it as the
+                            // target-2 layer beneath a target-1 BG
+                            // (mGBA `_compositeBlendNoObjwin`).
+                            if !o.drawn || prio < o.prio as i32 {
                                 o.drawn = true;
                                 o.prio = prio as u8;
                                 o.col = col;
                                 o.t1 = obj_t1_flag || ((a0 >> 10) & 3) == 1;
+                                o.t2 = obj_t2_flag;
                             }
                         }
                     }
@@ -1149,64 +1158,74 @@ fn render_objs(
                 if obj_fade && wm[sxu].effect {
                     col = apply_fade(col, fmode, evy);
                 }
-                // vs BG: OBJ wins ties (GBATEK). vs OBJ: strictly higher
-                // priority replaces; equal -> lower OAM index (scanned first)
-                // wins.
+                // OBJ-vs-OBJ only: strictly higher priority replaces;
+                // equal -> lower OAM index (scanned first) wins. The OBJ
+                // is kept even under a higher-priority BG -- the
+                // composite loop picks top vs beneath by priority and
+                // may blend a target-1 BG over this target-2 OBJ.
                 let o = &mut opx[sxu];
-                if prio <= bg_px[sxu].prio as i32 && (!o.drawn || prio < o.prio as i32) {
+                if !o.drawn || prio < o.prio as i32 {
                     o.drawn = true;
                     o.prio = prio as u8;
                     o.col = col;
                     o.t1 = obj_t1_flag || ((a0 >> 10) & 3) == 1;
+                    o.t2 = obj_t2_flag;
                 }
             }
         }
     }
 
     for sx in 0..FB_W {
-        // Alpha blending (mGBA `_compositeBlend*`): when the upper layer
-        // is target-1 and the layer beneath is target-2, the two colors
-        // are mixed with BLDA/BLDB instead of the upper one winning.
-        // `upper`/`lower` are (color, is_target2). The backdrop beneath
-        // a BG is target-2 via BLDCNT bit 13 (mGBA PostprocessBuffer);
-        // a BG under a target-2 backdrop is handled symmetrically by
-        // mixing the BG color over the backdrop only when the BG is
-        // target-1 and the backdrop is target-2.
-        let upper: Option<(u16, bool, bool)> = if opx[sx].drawn {
-            Some((opx[sx].col, opx[sx].t1, obj_t2_flag))
+        // Alpha blending (mGBA `_compositeBlendNoObjwin`): layers are
+        // merged pairwise by priority -- the top layer (OBJ wins ties)
+        // is target-1 and the layer beneath it is target-2 -- so the
+        // two colors are mixed with BLDA/BLDB instead of the top one
+        // winning outright. The layer beneath an OBJ is the best BG
+        // (or the backdrop); beneath a BG it is whichever of the best
+        // OBJ and the BG runner-up has the better priority (OBJ wins
+        // ties again), or the backdrop when neither exists. The
+        // backdrop beneath a BG is target-2 via BLDCNT bit 13.
+        let obj_top = opx[sx].drawn && (!bg_px[sx].opaque || opx[sx].prio <= bg_px[sx].prio);
+        let upper: Option<(u16, bool)> = if obj_top {
+            Some((opx[sx].col, opx[sx].t1))
         } else if bg_px[sx].opaque {
-            Some((bg_px[sx].col, bg_px[sx].t1, bg_px[sx].t2))
+            Some((bg_px[sx].col, bg_px[sx].t1))
         } else {
             None
         };
-        // Layer beneath the upper one: for an OBJ, the winning BG (or
-        // the backdrop); for a BG, the runner-up BG (or the backdrop).
-        let lower: Option<(u16, bool)> = if opx[sx].drawn {
+        let lower: Option<(u16, bool)> = if obj_top {
             if bg_px[sx].opaque {
                 Some((bg_px[sx].col, bg_px[sx].t2))
             } else {
                 Some((backdrop, bd_t2_flag))
             }
-        } else if bg_px[sx].opaque && bg_px[sx].run_opaque {
-            Some((bg_px[sx].run_col, bg_px[sx].run_t2))
         } else if bg_px[sx].opaque {
-            Some((backdrop, bd_t2_flag))
+            match (opx[sx].drawn, bg_px[sx].run_opaque) {
+                (true, true) => {
+                    if opx[sx].prio <= bg_px[sx].run_prio {
+                        Some((opx[sx].col, opx[sx].t2))
+                    } else {
+                        Some((bg_px[sx].run_col, bg_px[sx].run_t2))
+                    }
+                }
+                (true, false) => Some((opx[sx].col, opx[sx].t2)),
+                (false, true) => Some((bg_px[sx].run_col, bg_px[sx].run_t2)),
+                (false, false) => Some((backdrop, bd_t2_flag)),
+            }
         } else {
             None
         };
-        if let (Some((ucol, ut1, _)), Some((lcol, lt2))) = (upper, lower) {
+        if let (Some((ucol, ut1)), Some((lcol, lt2))) = (upper, lower) {
             if ut1 && lt2 && wm[sx].effect {
                 // Upper layer is target-1 (weight BLDA), lower is
-                // target-2 (weight BLDB) -- mGBA `_compositeBlend*` /
-                // `PostprocessBuffer` argument order.
+                // target-2 (weight BLDB) -- mGBA `_compositeBlend*`
+                // argument order.
                 row[sx] = u32::from(mix5bit(bl.blda, ucol, bl.bldb, lcol));
                 continue;
             }
         }
-        if opx[sx].drawn {
-            row[sx] = u32::from(opx[sx].col);
-        } else if bg_px[sx].opaque {
-            row[sx] = u32::from(bg_px[sx].col);
+        if let Some((ucol, _)) = upper {
+            row[sx] = u32::from(ucol);
         } else {
             // backdrop (optionally faded)
             let mut c = backdrop;
