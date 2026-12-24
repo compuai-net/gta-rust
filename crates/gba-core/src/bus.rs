@@ -1062,23 +1062,20 @@ impl Bus {
             } else {
                 u32::from(self.read16(src, 0, false))
             };
+            // DMA writes into the IO window land like any other write:
+            // mGBA routes them through its IO handler, and real games
+            // program BGCNT/HOFS via DMA (Castlevania Harmony of Dissonance:
+            // BGCNT0..3 = scrbase 28..31, BG0_HOFS = 0x83 arrive only via
+            // DMA; dropping IO writes left every BGCNT at 0 and the title
+            // screen rendered all four layers from screen block 0).
+            // Sound-FIFO DMAs cannot overflow the IO block: they use a
+            // FIXED destination (dad0, see is_fifo_dma above), so a CNT_L=0
+            // FIFO DMA writes 0x4000 units to the FIFO port itself -- never
+            // to IE/IF/IME. The IO skip this replaces (e45a2eb) was only
+            // needed while FIFO destinations advanced.
             if w32 {
-                // DMA writes into the IO window outside the APU FIFO ports
-                // (0x040000A0/0x040000A4) are ignored by the hardware:
-                // mGBA routes IO accesses through its IO handler, which
-                // only acts on the FIFO ports (and the DMA regs themselves
-                // are write-protected mid-transfer). A sound-FIFO DMA with
-                // CNT_L=0 (hardware-max 0x4000 units, DAD=0x040000A0) would
-                // otherwise overflow the whole IO block and zero IE/IF/IME/
-                // WAITCNT -- Zelda Minish Cap's boot DMA does exactly this,
-                // killing the VBlank IRQ it had just enabled (IE=0x2005) and
-                // freezing the CPU in its VBlank-flag poll. Skip those
-                // writes; source/dest advance and the run still completes
-                // (and a DMA that targets IE directly never reaches it).
-                if !is_io(dst) || dst == 0x0400_00A0 || dst == 0x0400_00A4 {
-                    self.write32(dst, unit, 0);
-                }
-            } else if !is_io(dst) || dst == 0x0400_00A0 || dst == 0x0400_00A4 {
+                self.write32(dst, unit, 0);
+            } else {
                 self.write16(dst, unit as u16, 0);
             }
             self.dma_eeprom_write_size = 0;
@@ -1768,14 +1765,15 @@ mod dma_reentrancy_tests {
         // POST-FIX: Kanal laeuft genau einmal, der Write kommt durch.
         b.write32(0x0400_00F0, 0x1234, 0);
 
-        // Der Lauf hat stattgefunden, aber die IO-Region ist DMA-sicher
-        // (IO-Guard in dma_run_channel): die 64KB-Ueberstroemung erreicht
-        // DAD1/CNT_H nicht mehr und korrumpiert sie nicht. Der Kanal bleibt
+        // Der Lauf hat stattgefunden, aber DAD1/CNT_H bleiben intakt:
+        // FIFO-DMAs schreiben immer an das feste Ziel dad0 (is_fifo_dma),
+        // eine CNT_L=0-Ueberstroemung erreicht die DMA-Register also nie.
+        // Der Kanal bleibt
         // enabled und gequeued (repeat) -- das ist das mGBA-treue Verhalten;
         // die alte Assertion "dad == 0x5A5A0008" pruefte die kaputte
         // Ueberstroemung, die IE/IF/IME loeschte (Zelda-Hang).
-        assert_eq!(b.dma.ch[1].dad, 0x0400_00A0, "IO guard keeps DAD1 intact");
-        assert_eq!(b.dma.ch[1].cnt_h, 0xB600, "IO guard keeps CNT_H intact");
+        assert_eq!(b.dma.ch[1].dad, 0x0400_00A0, "fixed FIFO dest keeps DAD1 intact");
+        assert_eq!(b.dma.ch[1].cnt_h, 0xB600, "fixed FIFO dest keeps CNT_H intact");
         assert_eq!(b.dma_running, 0, "re-entrancy guard leaves no residue");
         assert!(b.dma.ch[1].enabled(), "channel survives the overflow");
         assert!(b.dma.ch[1].queued, "repeat re-arms after the run");
