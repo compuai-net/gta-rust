@@ -1458,6 +1458,7 @@ impl Cpu {
             let op = (hw >> 9) & 7; // bits[11:9] select the transfer
             match op {
                 0 => bus.write32(base, self.r[rt], addr), // 0x5000 STR
+                1 => bus.write16(base, (self.r[rt] & 0xFFFF) as u16, addr), // 0x5200 STRH
                 2 => bus.write8(base, (self.r[rt] & 0xFF) as u8, addr), // 0x5400 STRB
                 3 => {
                     // 0x5600 LDRSB
@@ -1472,7 +1473,7 @@ impl Cpu {
                     let sh = bus.read16(base, addr, true) as i16;
                     self.r[rt] = sh as i32 as u32;
                 }
-                _ => {} // 0x5200 unused
+                _ => {} // unreachable: all 8 op values handled above
             }
             cost = 2;
         }
@@ -2406,6 +2407,49 @@ mod tests {
         bus.write32(0x0300_3CA4, 0xE164_F000, 0x0300_3CA4); // msr spsr_s, r0
         cpu.step_arm(&mut bus);
         assert_eq!(cpu.spsr_bank[2], 0x21FF_001F, "msr spsr_s writes bits[23:16] only");
+    }
+
+    #[test]
+    fn thumb_strh_reg_offset_bios_cpuset() {
+        // BIOS CpuSet halfword copy loop (emibios 0x35a/0x35c, Capstone-verified):
+        //   ldrh r3, [r0, r5]  (0x5B43)
+        //   strh r3, [r1, r5]  (0x534B)
+        // The STRH register-offset form (op=1 in the 0x5000-0x5FFF table) was
+        // missing from step_thumb and fell into the `_ => {}` NOP, so the
+        // BIOS copied nothing: FROM/WORK palette buffers stayed zero and
+        // FireRed booted to a black screen. Golden = exact BIOS word.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0000_035c, 0x534B); // strh r3, [r1, r5]
+        thumb_pc(&mut cpu, 0x0000_035c);
+        cpu.r[1] = 0x0203_71f8; // FROM buffer base (FireRed title palette)
+        cpu.r[5] = 0x2;         // halfword offset -> 0x020371fa
+        cpu.r[3] = 0x1234_5678; // only low 16 bits stored
+        let cost = cpu.step_thumb(&mut bus);
+        assert_eq!(cost, 2);
+        assert_eq!(bus.read16(0x0203_71fa, 0x35c, true), 0x5678);
+
+        // Odd offset lands on the unaligned halfword address.
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0000_035c, 0x534B);
+        thumb_pc(&mut cpu, 0x0000_035c);
+        cpu.r[1] = 0x0203_71f8;
+        cpu.r[5] = 0x4;
+        cpu.r[3] = 0x24A3;
+        cpu.step_thumb(&mut bus);
+        assert_eq!(bus.read16(0x0203_71fc, 0x35c, true), 0x24A3);
+
+        // Round-trip through LDRH register-offset (0x5B4A: ldrh r2, [r1, r5]).
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        bus.put16(0x0000_035a, 0x5B4A);
+        thumb_pc(&mut cpu, 0x0000_035a);
+        cpu.r[1] = 0x0203_71f8;
+        cpu.r[5] = 0x2;
+        bus.write16(0x0203_71fa, 0x24A3, 0x35a);
+        cpu.step_thumb(&mut bus);
+        assert_eq!(cpu.r[2], 0x24A3);
     }
 
     #[test]
