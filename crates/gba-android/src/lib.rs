@@ -3,7 +3,8 @@
 //! Mirrors the C++ `gba_jni.cpp` surface (NativeLib.java), but backed by
 //! the Rust `Machine` directly:
 //!   * handle = `Box<Machine>` as a raw pointer (jlong), owned by the caller
-//!   * boot() is BIOS-less (SavOpts::default) -- same as the GUI/CLI default
+//!   * boot() is BIOS-less (SavOpts::default) unless nativeLoadBios() was
+//!     called first -- then boot() enters at the real BIOS reset vector
 //!   * frame conversion uses the GUI/CLI rgb555->rgb888 formula
 //!     (R = bits 10-14, G = bits 5-9, B = bits 0-4, GBATEK BGR555)
 //!   * audio is drained from `Machine.ring` (48 kHz mono s16)
@@ -81,6 +82,27 @@ pub extern "system" fn Java_net_compuai_gbarust_NativeLib_nativeLoadRom(
     match unsafe { with_machine(handle, |m| m.boot(&path, &SavOpts::default())) } {
         Some(true) => 0,
         _ => -1,
+    }
+}
+
+/// Load a real GBA BIOS image (16 KB) before the next boot(). boot() then
+/// enters at the BIOS reset vector 0x00000000 instead of the BIOS-less
+/// hand-off at 0x08000000. Returns 0 on success, 1 on failure (missing
+/// file, empty, or > 0x4000 bytes -- Bus::load_bios contract).
+#[no_mangle]
+pub extern "system" fn Java_net_compuai_gbarust_NativeLib_nativeLoadBios(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    path: JString,
+) -> jint {
+    let path = jstring_to_string(&mut env, &path);
+    if path.is_empty() {
+        return 1;
+    }
+    match unsafe { with_machine(handle, |m| m.load_bios(&path)) } {
+        Some(true) => 0,
+        _ => 1,
     }
 }
 
