@@ -1,0 +1,366 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-activity UI: library screen and game screen toggled by visibility. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg">
+
+    <!-- ============ LIBRARY ============ -->
+    <LinearLayout
+        android:id="@+id/libraryScreen"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:id="@+id/libraryTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="34sp"
+            android:textStyle="bold"
+            android:paddingTop="8dp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Game Boy Advance"
+            android:textColor="@color/text_secondary"
+            android:textSize="16sp"
+            android:paddingBottom="16dp" />
+
+        <Button
+            android:id="@+id/openRomButton"
+            style="@style/Widget.CompuAI.Button.Primary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Open ROM (.gba)" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingTop="12dp"
+            android:paddingBottom="4dp">
+            <TextView
+                android:id="@+id/biosStatus"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="BIOS: not set (BIOS-less boot)"
+                android:textColor="@color/text_secondary" />
+            <Button
+                android:id="@+id/setBiosButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Set BIOS" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Recent games"
+            android:textColor="@color/text_secondary"
+            android:textSize="14sp"
+            android:textStyle="bold"
+            android:paddingTop="16dp"
+            android:paddingBottom="8dp" />
+
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+            <LinearLayout
+                android:id="@+id/gameList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center"
+            android:paddingTop="12dp">
+            <CheckBox
+                android:id="@+id/soundToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Sound" />
+            <CheckBox
+                android:id="@+id/vibrationToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Vibration"
+                android:layout_marginStart="24dp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- ============ GAME ============ -->
+    <FrameLayout
+        android:id="@+id/gameScreen"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone">
+
+        <!-- Top bar: transport controls, kept thumb-friendly and compact. -->
+        <LinearLayout
+            android:id="@+id/topBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:padding="8dp"
+            android:background="@color/surface">
+            <Button
+                android:id="@+id/pauseButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
+                android:text="Pause" />
+            <Button
+                android:id="@+id/quickSaveButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
+                android:text="Save" />
+            <Button
+                android:id="@+id/quickLoadButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
+                android:text="Load" />
+            <Button
+                android:id="@+id/resetButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
+                android:text="Reset" />
+            <Button
+                android:id="@+id/speedButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
+                android:text="1x" />
+            <Button
+                android:id="@+id/muteButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
+                android:text="Sound: on" />
+            <TextView
+                android:id="@+id/fpsLabel"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:gravity="end"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+            <Button
+                android:id="@+id/menuButton"
+                style="@style/Widget.CompuAI.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minHeight="40dp"
+                android:text="Menu" />
+        </LinearLayout>
+
+        <!-- Center: the 240x160 framebuffer, letterboxed. -->
+        <net.compuai.gbarust.GameScreenView
+            android:id="@+id/screenView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_marginTop="52dp"
+            android:background="@android:color/black" />
+
+        <!-- Touch controls overlay: children handle their own touches. -->
+        <FrameLayout
+            android:id="@+id/controlsOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent">
+
+            <net.compuai.gbarust.DPadView
+                android:id="@+id/dpad"
+                android:layout_width="212dp"
+                android:layout_height="212dp"
+                android:layout_gravity="start|bottom"
+                android:layout_marginStart="20dp"
+                android:layout_marginBottom="20dp" />
+
+            <FrameLayout
+                android:layout_width="240dp"
+                android:layout_height="176dp"
+                android:layout_gravity="end|bottom"
+                android:layout_marginEnd="20dp"
+                android:layout_marginBottom="20dp">
+                <net.compuai.gbarust.TouchButton
+                    android:id="@+id/buttonB"
+                    android:layout_width="92dp"
+                    android:layout_height="92dp"
+                    android:layout_gravity="start|bottom" />
+                <net.compuai.gbarust.TouchButton
+                    android:id="@+id/buttonA"
+                    android:layout_width="92dp"
+                    android:layout_height="92dp"
+                    android:layout_gravity="end|top" />
+            </FrameLayout>
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal|bottom"
+                android:layout_marginBottom="24dp"
+                android:orientation="horizontal">
+                <net.compuai.gbarust.TouchButton
+                    android:id="@+id/buttonSelect"
+                    android:layout_width="108dp"
+                    android:layout_height="44dp" />
+                <net.compuai.gbarust.TouchButton
+                    android:id="@+id/buttonStart"
+                    android:layout_width="108dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="16dp" />
+            </LinearLayout>
+
+            <net.compuai.gbarust.TouchButton
+                android:id="@+id/buttonL"
+                android:layout_width="128dp"
+                android:layout_height="52dp"
+                android:layout_gravity="start|top"
+                android:layout_marginStart="12dp"
+                android:layout_marginTop="64dp" />
+
+            <net.compuai.gbarust.TouchButton
+                android:id="@+id/buttonR"
+                android:layout_width="128dp"
+                android:layout_height="52dp"
+                android:layout_gravity="end|top"
+                android:layout_marginEnd="12dp"
+                android:layout_marginTop="64dp" />
+        </FrameLayout>
+
+        <!-- Pause menu overlay. -->
+        <FrameLayout
+            android:id="@+id/pauseOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#B30B0F14"
+            android:visibility="gone">
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:orientation="vertical"
+                android:padding="20dp"
+                android:background="@drawable/card_bg">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Paused"
+                    android:textSize="24sp"
+                    android:textStyle="bold"
+                    android:paddingBottom="12dp" />
+                <Button
+                    android:id="@+id/resumeButton"
+                    style="@style/Widget.CompuAI.Button.Primary"
+                    android:layout_width="280dp"
+                    android:layout_height="wrap_content"
+                    android:text="Resume" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Save state"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="4dp" />
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+                    <Button
+                        android:id="@+id/saveSlot1"
+                        style="@style/Widget.CompuAI.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Slot 1" />
+                    <Button
+                        android:id="@+id/saveSlot2"
+                        style="@style/Widget.CompuAI.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Slot 2" />
+                    <Button
+                        android:id="@+id/saveSlot3"
+                        style="@style/Widget.CompuAI.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Slot 3" />
+                </LinearLayout>
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Load state"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="14sp"
+                    android:textStyle="bold"
+                    android:paddingTop="12dp"
+                    android:paddingBottom="4dp" />
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+                    <Button
+                        android:id="@+id/loadSlot1"
+                        style="@style/Widget.CompuAI.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Slot 1" />
+                    <Button
+                        android:id="@+id/loadSlot2"
+                        style="@style/Widget.CompuAI.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Slot 2" />
+                    <Button
+                        android:id="@+id/loadSlot3"
+                        style="@style/Widget.CompuAI.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Slot 3" />
+                </LinearLayout>
+                <Button
+                    android:id="@+id/pauseResetButton"
+                    style="@style/Widget.CompuAI.Button"
+                    android:layout_width="280dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Reset game" />
+                <Button
+                    android:id="@+id/quitButton"
+                    style="@style/Widget.CompuAI.Button"
+                    android:layout_width="280dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Quit to library" />
+            </LinearLayout>
+        </FrameLayout>
+    </FrameLayout>
+</FrameLayout>

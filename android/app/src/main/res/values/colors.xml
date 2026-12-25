@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- CompuAI branding: "Compu" white, "AI" blue (RGB 64,145,255). -->
+    <color name="ai_blue">#FF4091FF</color>
+    <color name="ai_blue_dark">#FF2E6FD8</color>
+    <color name="bg">#FF0B0F14</color>
+    <color name="surface">#FF151C26</color>
+    <color name="surface2">#FF1E2938</color>
+    <color name="text_primary">#FFFFFFFF</color>
+    <color name="text_secondary">#FF9AA7B8</color>
+    <color name="control_idle">#33FFFFFF</color>
+    <color name="control_pressed">#FF4091FF</color>
+    <color name="divider">#FF26303F</color>
+    <color name="danger">#FFFF5252</color>
+</resources>

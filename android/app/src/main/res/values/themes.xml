@@ -1,0 +1,31 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.CompuAIGBA" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorBackground">@color/bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:buttonStyle">@style/Widget.CompuAI.Button</item>
+    </style>
+
+    <style name="Widget.CompuAI.Button" parent="android:Widget.Material.Button">
+        <item name="android:background">@drawable/btn_chip</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">16dp</item>
+        <item name="android:paddingEnd">16dp</item>
+        <item name="android:stateListAnimator">@null</item>
+    </style>
+
+
+    <style name="Widget.CompuAI.Button.Primary" parent="Widget.CompuAI.Button">
+        <item name="android:background">@drawable/btn_primary</item>
+        <item name="android:textColor">@color/text_primary</item>
+    </style>
+
+    <style name="Widget.CompuAI.Card" parent="android:Widget">
+        <item name="android:background">@drawable/card_bg</item>
+    </style>
+</resources>
+
