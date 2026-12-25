@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/gba-core", "crates/gba-tests", "crates/gta-log", "crates/gba-cli", "crates/gba-gui", "crates/gba-dbg"]
+members = ["crates/gba-core", "crates/gba-tests", "crates/gta-log", "crates/gba-cli", "crates/gba-gui", "crates/gba-dbg", "crates/gba-android"]
 
 [workspace.package]
 version = "0.1.0"
