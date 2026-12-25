@@ -48,7 +48,9 @@ class EmulatorEngine(
     private var romPath: String? = null
     private var biosPath: String? = null
     private var frameBuffer: ByteBuffer? = null
-    private var bitmap: Bitmap? = null
+    private var bitmapA: Bitmap? = null
+    private var bitmapB: Bitmap? = null
+    private var writeBitmapB: Boolean = false
     private var audioTrack: AudioTrack? = null
     private val audioChunk = ShortArray(AUDIO_CHUNK)
 
@@ -86,7 +88,9 @@ class EmulatorEngine(
         this.biosPath = biosPath
         frameBuffer = ByteBuffer.allocateDirect(FB_W * FB_H * 4)
             .order(ByteOrder.nativeOrder())
-        bitmap = Bitmap.createBitmap(FB_W, FB_H, Bitmap.Config.ARGB_8888)
+        bitmapA = Bitmap.createBitmap(FB_W, FB_H, Bitmap.Config.ARGB_8888)
+        bitmapB = Bitmap.createBitmap(FB_W, FB_H, Bitmap.Config.ARGB_8888)
+        writeBitmapB = false
         initAudio()
         paused = false
         thread = Thread(::runLoop, "gba-engine").apply { isDaemon = true; start() }
@@ -217,7 +221,10 @@ class EmulatorEngine(
                 applyInputDiffs()
                 NativeLib.nativeRunFrame(handle)
                 val buf = frameBuffer
-                val bmp = bitmap
+                // Ping-pong: write into the bitmap the UI thread is NOT
+                // drawing, so copyPixelsFromBuffer never races onDraw.
+                val bmp = if (writeBitmapB) bitmapB else bitmapA
+                writeBitmapB = !writeBitmapB
                 if (buf != null && bmp != null) {
                     // Native writes through the raw buffer address and does
                     // not advance the position -- set the window explicitly.
@@ -248,7 +255,8 @@ class EmulatorEngine(
             val elapsed = System.nanoTime() - t0
             if (elapsed < target) {
                 try {
-                    Thread.sleep((target - elapsed) / 1_000_000)
+                    val rem = target - elapsed
+                    Thread.sleep(rem / 1_000_000, (rem % 1_000_000).toInt())
                 } catch (_: InterruptedException) {
                     return
                 }

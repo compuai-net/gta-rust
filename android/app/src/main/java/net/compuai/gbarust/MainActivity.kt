@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var speedButton: Button
     private lateinit var muteButton: Button
     private lateinit var biosStatus: TextView
+    private lateinit var biosToggle: CheckBox
     private lateinit var gameList: LinearLayout
     private lateinit var soundToggle: CheckBox
     private lateinit var vibrationToggle: CheckBox
@@ -92,6 +93,7 @@ class MainActivity : ComponentActivity() {
         speedButton = findViewById(R.id.speedButton)
         muteButton = findViewById(R.id.muteButton)
         biosStatus = findViewById(R.id.biosStatus)
+        biosToggle = findViewById(R.id.biosToggle)
         gameList = findViewById(R.id.gameList)
         soundToggle = findViewById(R.id.soundToggle)
         vibrationToggle = findViewById(R.id.vibrationToggle)
@@ -101,6 +103,7 @@ class MainActivity : ComponentActivity() {
         bindGameControls()
         bindTopBar()
         bindPauseOverlay()
+        ensureBundledBios()
         refreshBiosStatus()
         refreshGameList()
         showLibrary()
@@ -132,6 +135,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun bindLibrary() {
+        biosToggle.isChecked = prefs.getBoolean(KEY_BIOS_ENABLED, false)
+        biosToggle.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(KEY_BIOS_ENABLED, checked).apply()
+            refreshBiosStatus()
+        }
         soundToggle.isChecked = prefs.getBoolean(KEY_SOUND, true)
         vibrationToggle.isChecked = prefs.getBoolean(KEY_VIBRATION, true)
         soundToggle.setOnCheckedChangeListener { _, checked ->
@@ -159,12 +167,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Copy the bundled emibios asset to files/bios/ on first run and
+     *  register it, so BIOS boot is one toggle away. Never overrides a
+     *  user-picked BIOS. Does NOT enable BIOS by default: the BIOS-less
+     *  boot uses native SWI services and is measurably faster. */
+    private fun ensureBundledBios() {
+        val existing = prefs.getString(KEY_BIOS_PATH, null)
+        if (existing != null && File(existing).exists()) return
+        val dest = File(File(filesDir, "bios").apply { mkdirs() }, "gba_bios.bin")
+        if (!dest.exists()) {
+            runCatching {
+                assets.open("gba_bios.bin").use { input ->
+                    dest.outputStream().use { input.copyTo(it) }
+                }
+            }.onFailure {
+                android.util.Log.w("MainActivity", "bundled BIOS copy failed", it)
+                return
+            }
+        }
+        if (prefs.getString(KEY_BIOS_PATH, null) == null) {
+            prefs.edit().putString(KEY_BIOS_PATH, dest.absolutePath).apply()
+        }
+    }
+
     private fun refreshBiosStatus() {
         val path = prefs.getString(KEY_BIOS_PATH, null)
-        biosStatus.text = if (path != null && File(path).exists()) {
-            "BIOS: set (${File(path).name})"
-        } else {
-            "BIOS: not set (BIOS-less boot)"
+        val enabled = prefs.getBoolean(KEY_BIOS_ENABLED, false)
+        biosStatus.text = when {
+            enabled && path != null && File(path).exists() -> "BIOS: enabled (${File(path).name})"
+            path != null && File(path).exists() -> "BIOS: available (${File(path).name}) - BIOS-less boot (faster)"
+            else -> "BIOS: not set (BIOS-less boot)"
         }
     }
 
@@ -277,7 +309,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startGame(romPath: String) {
-        val bios = prefs.getString(KEY_BIOS_PATH, null)?.takeIf { File(it).exists() }
+        val bios = if (prefs.getBoolean(KEY_BIOS_ENABLED, false)) {
+            prefs.getString(KEY_BIOS_PATH, null)?.takeIf { File(it).exists() }
+        } else null
         if (!engine.start(romPath, bios)) {
             Toast.makeText(this, "Could not load ROM", Toast.LENGTH_LONG).show()
             return
@@ -457,6 +491,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val PREFS = "compuai-gba"
         private const val KEY_BIOS_PATH = "bios_path"
+    private const val KEY_BIOS_ENABLED = "bios_enabled"
         private const val KEY_SOUND = "sound"
         private const val KEY_VIBRATION = "vibration"
         private const val KEY_RECENTS = "recents"
