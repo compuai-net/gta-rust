@@ -16,6 +16,10 @@ pub struct AudioRing {
     r: u32,
     w: u32,
     total: u64,
+    /// `total` value at the last resync() (savestate load). Samples with
+    /// index < base are virtual (never buffered); drain() reports only
+    /// samples produced since then.
+    base: u64,
 }
 
 impl Default for AudioRing {
@@ -33,6 +37,7 @@ impl AudioRing {
             r: 0,
             w: 0,
             total: 0,
+            base: 0,
         }
     }
 
@@ -74,8 +79,9 @@ impl AudioRing {
     /// Used only by the non-consuming WAV export.
     fn buffered(&self) -> u64 {
         let c = self.capacity() as u64;
-        if self.total < c {
-            self.total
+        let since = self.total.saturating_sub(self.base);
+        if since < c {
+            since
         } else {
             c
         }
@@ -101,6 +107,24 @@ impl AudioRing {
         n
     }
 
+    /// Realign the ring with a restored cycle count (savestate load).
+    ///
+    /// `total` is monotonic and is compared by the Machine audio pump
+    /// against `cpu.cycles / 350`; a load restores `cpu.cycles`
+    /// (backwards) but not the ring, so without this the pump saw
+    /// `produced() >= audio_target` and never ticked the APU again,
+    /// and stale pre-load samples stayed readable. The buffer is
+    /// zeroed, the read cursor is parked at `produced` (nothing
+    /// unread), and `base` marks the first post-load sample so
+    /// drain() reports only new audio.
+    pub fn resync(&mut self, produced: u64) {
+        self.buf.fill(0);
+        self.total = produced;
+        self.base = produced;
+        self.r = produced as u32;
+        self.w = (produced % self.buf.len() as u64) as u32;
+    }
+
     /// Consuming drain that APPENDS to `out` (does not clear it): copies
     /// every sample produced so far, oldest first, advancing the read
     /// cursor. Used by the --wav-full capture, which drains once per frame
@@ -123,8 +147,9 @@ impl AudioRing {
         out.clear();
         let n = self.buffered();
         let c = self.capacity() as u64;
-        // Oldest buffered sample sits at w_ when the ring is full, else at 0.
-        let start = if self.total >= c { self.w } else { 0 };
+        // Oldest buffered sample sits at w_ when the ring is full, else at
+        // the first slot written after the last resync().
+        let start = if self.buffered() >= c { self.w } else { (self.base % c) as u32 };
         out.reserve(n as usize);
         for i in 0..n {
             // C++ promotes start/w_ (u32) through the u64 loop arithmetic.
@@ -163,5 +188,32 @@ mod tests {
         let mut out = Vec::new();
         r.drain_into(&mut out);
         assert_eq!(out, vec![20, 30, 40, 50]); // last 4 (capacity), oldest dropped
+    }
+
+    #[test]
+    fn resync_drops_stale_and_drain_reports_only_new() {
+        let mut r = AudioRing::new(8);
+        for i in 0..5 { r.push(i * 10); }
+        // Simulate a load: cycles went backwards, ring must forget.
+        r.resync(3);
+        assert_eq!(r.produced(), 3);
+        assert_eq!(r.pending(), 0);
+        r.push(100);
+        r.push(200);
+        let mut out = Vec::new();
+        r.drain(&mut out);
+        assert_eq!(out, vec![100, 200]);
+        let mut out2 = Vec::new();
+        r.drain_into(&mut out2);
+        assert_eq!(out2, vec![100, 200]);
+    }
+    #[test]
+    fn resync_then_overflow_drain_keeps_only_newest() {
+        let mut r = AudioRing::new(4);
+        r.resync(100);
+        for i in 0..6 { r.push(i * 10); }
+        let mut out = Vec::new();
+        r.drain(&mut out);
+        assert_eq!(out, vec![20, 30, 40, 50]);
     }
 }

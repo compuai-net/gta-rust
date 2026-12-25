@@ -296,6 +296,12 @@ impl Machine {
         crate::savestate::load(&mut self.bus, &mut self.cpu, &mut self.ppu, blob)?;
         self.bus
             .set_ppu_sync(self.ppu.dispstat_flags(), self.ppu.line());
+        // The audio ring is not part of the blob, but the pump gates
+        // production on ring.produced() < cpu.cycles / 350 -- the
+        // restored cycles go backwards while produced() is monotonic,
+        // so without resync the pump would stall until the run caught
+        // up with the pre-load position (sound lost after load).
+        self.ring.resync(self.cpu.cycles / 350);
         Ok(())
     }
 
